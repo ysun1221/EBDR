@@ -12,3 +12,8 @@ __pycache__/
 *.pth
 *.pkl
 *.npz
+.vscode
+venv
+data/
+teacher_checkpoints/
+data/cifar-100-python/

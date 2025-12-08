@@ -112,11 +112,11 @@ def rded_refresh_buffer(
 ) -> Tuple[int, int, int]:
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
-    try:
-        buffer_ds = _buffer_as_dataset(er_model.buffer)
-        union = ConcatDataset([train_dataset, buffer_ds])
-    except Exception:
-        union = train_dataset
+#    try:
+    buffer_ds = _buffer_as_dataset(er_model.buffer)
+    union = ConcatDataset([train_dataset, buffer_ds])
+    #except Exception:
+     #   union = train_dataset
 
     x0, y0 = union[0]
     bpi = _bytes_per_image(x0)

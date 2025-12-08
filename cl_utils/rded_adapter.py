@@ -1,3 +1,4 @@
+# RDED_CL/cl_utils/rded-adapter.py
 from __future__ import annotations
 from typing import Any, Callable, Dict, Optional, Tuple
 import os, sys, tempfile, subprocess, json, importlib
@@ -34,7 +35,20 @@ class RDEDDistiller:
         if self.backend is not None:
             x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
         else:
+            #debug
+            print(f"[RDED-ADAPTER] per_class={per_class}, "
+                f"x.shape={getattr(x, 'shape', None)}, "
+                f"y_unique={torch.unique(y)}")
+
             x_s, y_s = self._run_via_subprocess(x, y, per_class,device)
+            #debug
+            print(
+                "[RDED-ADAPTER] out: x_s.shape={}, per-class counts={}".format(
+                    getattr(x_s, "shape", None),
+                    [(int(c), int((y_s == c).sum())) for c in torch.unique(y_s)]
+                )
+            )
+
         return TensorDataset(x_s.detach().cpu().contiguous(), y_s.detach().cpu().contiguous())
     
     # load entire dataset into memory efficiently
@@ -133,6 +147,11 @@ class RDEDDistiller:
                 "seed": int(self.cfg.get("seed", 1)),
                 "device": str(device),
             }
+            #new
+            teacher_ckpt = self.cfg.get("teacher_ckpt", None)
+            if teacher_ckpt is not None:
+                cfg_min["teacher_ckpt"] = str(teacher_ckpt)
+
             cfg_json = (td / "cfg.json")
             cfg_json.write_text(json.dumps(cfg_min))
 
@@ -194,25 +213,45 @@ class RDEDDistiller:
                 sys.path.insert(0, r)
 
         candidates = [
-            # (module path, function name)
             ("synthesize.api", "distill_dataset"),
             ("scripts.api", "distill_dataset"),
             ("api", "distill_dataset"),
             ("runner", "distill"),
-            ("main", "distill"), 
+            ("main", "distill"),
         ]
+
         for path, name in candidates:
             try:
+                old_argv = sys.argv
+                sys.argv = [old_argv[0]]
+
+                print(f"[RDEDDistiller] Trying backend {path}.{name}")
                 mod = importlib.import_module(path)
-                fn = getattr(mod, name, None)
-                if callable(fn):
-                    return self._wrap_backend(fn)
-            except ModuleNotFoundError:
+            except Exception as e:
+                print(f"[RDEDDistiller] Failed importing {path}: {e}")
+                sys.argv = old_argv
                 continue
+            finally:
+                sys.argv = old_argv
+
+            fn = getattr(mod, name, None)
+            if callable(fn):
+                print(f"[RDEDDistiller] USING backend {path}.{name}")
+                return self._wrap_backend(fn)
+            else:
+                print(f"[RDEDDistiller] {path}.{name} is not callable")
+
+        print("[RDEDDistiller] No Python backend found, will fall back to subprocess bridge.")
         return None
+
+
         
     def _wrap_backend(self, fn:Callable) -> Callable:
         def call(x, y, per_class, cfg, device):
+            extra = {}
+            teacher_ckpt = cfg.get("teacher_ckpt", None)
+            if teacher_ckpt is not None:
+                extra["teacher_ckpt"] = teacher_ckpt
             return fn(
                 x, y,
                 per_class=per_class,
@@ -221,6 +260,7 @@ class RDEDDistiller:
                 augment=cfg.get("augment", True),
                 seed=cfg.get("seed", 1),
                 device=device,
+                **extra,
             )
         return call
         
