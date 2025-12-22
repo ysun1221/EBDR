@@ -32,16 +32,23 @@ class RDEDDistiller:
     def distill(self, dataset, per_class, device: Optional[str]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         x, y = self._gather(dataset, device)
-        if self.backend is not None:
+
+        if bool(self.cfg.get("debug", False)):
+            print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")
+
+        if bool(self.cfg.get("identity", False)) or self.cfg.get("mode", "") == "identity":
+            x_s, y_s = self._identity_distill(x, y, per_class, device)
+
+        elif self.backend is not None:
             x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
         else:
-            #debug
             print(f"[RDED-ADAPTER] per_class={per_class}, "
-                f"x.shape={getattr(x, 'shape', None)}, "
-                f"y_unique={torch.unique(y)}")
+                  f"x.shape={getattr(x, 'shape', None)}, "
+                  f"y_unique={torch.unique(y)}")
 
-            x_s, y_s = self._run_via_subprocess(x, y, per_class,device)
-            #debug
+            x_s, y_s = self._run_via_subprocess(x, y, per_class, device)
+
+        if bool(self.cfg.get("debug", False)):
             print(
                 "[RDED-ADAPTER] out: x_s.shape={}, per-class counts={}".format(
                     getattr(x_s, "shape", None),
@@ -93,7 +100,12 @@ class RDEDDistiller:
         xs, ys = [], []
         for batch in loader:
             if isinstance(batch, (list, tuple)) and len(batch) >= 2:
-                xb, yb = batch[0], batch[1]
+                xb = batch[0]
+                yb = batch[1]
+                # Prefer unnormalized/not-augmented view when available (e.g., MyCIFAR100 returns it at idx 2)
+                if len(batch) >= 3 and torch.is_tensor(batch[2]) and torch.is_tensor(xb):
+                    if batch[2].shape == xb.shape:
+                        xb = batch[2]
             else:
                 raise ValueError("Expected batches like (images, labels).")
 
@@ -119,6 +131,31 @@ class RDEDDistiller:
             raise ValueError("Labels must be [N] and match images")
 
         return x, y
+
+    def _identity_distill(self, x: torch.Tensor, y: torch.Tensor, per_class: int,
+                           device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Debug/ablation path: skip any RDED backend and just subsample real images
+        to hit the per-class target. This should behave like a plain ER-style buffer
+        refill and is useful to isolate adapter/loader bugs.
+        """
+        classes = torch.unique(y).tolist()
+        g = torch.Generator(device=device).manual_seed(int(self.cfg.get("seed", 1)))
+        out_x, out_y = [], []
+        for c in classes:
+            idx = (y == c).nonzero(as_tuple=True)[0]
+            if idx.numel() == 0:
+                continue
+            take = idx if idx.numel() <= per_class else idx[torch.randperm(idx.numel(), generator=g, device=device)[:per_class]]
+            out_x.append(x[take])
+            out_y.append(y[take])
+        if out_x:
+            x_s = torch.cat(out_x, dim=0)
+            y_s = torch.cat(out_y, dim=0)
+        else:
+            x_s = x[:min(per_class * max(1, len(classes)), x.shape[0])]
+            y_s = y[:x_s.shape[0]]
+        return x_s, y_s
     
 
     #
@@ -225,10 +262,12 @@ class RDEDDistiller:
                 old_argv = sys.argv
                 sys.argv = [old_argv[0]]
 
-                print(f"[RDEDDistiller] Trying backend {path}.{name}")
+                if self.cfg.get("debug", False):
+                    print(f"[RDEDDistiller] Trying backend {path}.{name}")
                 mod = importlib.import_module(path)
             except Exception as e:
-                print(f"[RDEDDistiller] Failed importing {path}: {e}")
+                if self.cfg.get("debug", False):
+                    print(f"[RDEDDistiller] Failed importing {path}: {e}")
                 sys.argv = old_argv
                 continue
             finally:
@@ -236,12 +275,15 @@ class RDEDDistiller:
 
             fn = getattr(mod, name, None)
             if callable(fn):
-                print(f"[RDEDDistiller] USING backend {path}.{name}")
+                if self.cfg.get("debug", False):
+                    print(f"[RDEDDistiller] USING backend {path}.{name}")
                 return self._wrap_backend(fn)
             else:
-                print(f"[RDEDDistiller] {path}.{name} is not callable")
+                if self.cfg.get("debug", False):
+                    print(f"[RDEDDistiller] {path}.{name} is not callable")
 
-        print("[RDEDDistiller] No Python backend found, will fall back to subprocess bridge.")
+        if self.cfg.get("debug", False):
+            print("[RDEDDistiller] No Python backend found, will fall back to subprocess bridge.")
         return None
 
 

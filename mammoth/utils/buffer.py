@@ -492,6 +492,67 @@ class Buffer:
                 if true_labels is not None:
                     self.true_labels[index] = true_labels[i].to(self.device)
 
+    @torch.no_grad()
+    def replace_within_classes(self, examples: torch.Tensor, labels: torch.Tensor, class_ids=None, shuffle: bool = True) -> int:
+        """
+        Overwrite existing buffer entries whose labels belong to `class_ids` with (examples, labels).
+
+        This is used to inject distilled data at task boundaries while keeping baseline ER behavior during training.
+
+        Returns:
+            int: how many items were actually written into the buffer
+        """
+        if examples is None or labels is None:
+            return 0
+        if examples.numel() == 0:
+            return 0
+
+        n = len(self)
+        if n == 0:
+            self.add_data(examples=examples.to(self.device), labels=labels.to(self.device))
+            return int(examples.shape[0])
+
+        if not hasattr(self, 'labels') or not hasattr(self, 'examples'):
+            self.init_tensors(examples, labels, None, None, None)
+
+        tgt = labels.to(self.device)
+        x = examples.to(self.device)
+
+        if class_ids is None:
+            cls_tensor = torch.unique(tgt)
+        else:
+            cls_tensor = torch.as_tensor(list(class_ids), device=self.device, dtype=tgt.dtype)
+
+        buf_y = self.labels[:n]
+        try:
+            mask = torch.isin(buf_y, cls_tensor)
+        except Exception:
+            mask = (buf_y.unsqueeze(1) == cls_tensor.unsqueeze(0)).any(dim=1)
+
+        pool = torch.nonzero(mask, as_tuple=True)[0]
+        need = int(tgt.shape[0])
+
+        if pool.numel() < need:
+            all_idx = torch.randperm(n, device=self.device)
+            extra = all_idx[: max(0, need - pool.numel())]
+            pool = torch.cat([pool, extra], dim=0)
+
+        if shuffle:
+            perm_pool = torch.randperm(pool.numel(), device=self.device)[:need]
+            pool = pool[perm_pool]
+        else:
+            pool = pool[:need]
+
+        if shuffle:
+            perm_in = torch.randperm(need, device=self.device)
+            x = x[perm_in]
+            tgt = tgt[perm_in]
+
+        self.examples[pool] = x[:pool.numel()]
+        self.labels[pool] = tgt[:pool.numel()]
+
+        return int(pool.numel())
+
     def get_data(self, size: int, transform: nn.Module = None, return_index=False, device=None,
                  mask_task_out=None, cpt=None, return_not_aug=False, not_aug_transform=None, force_indexes=None) -> Tuple:
         """
