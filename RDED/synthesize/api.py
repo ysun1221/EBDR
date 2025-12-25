@@ -54,13 +54,14 @@ def distill_dataset(
         M ≈ per_class * (#classes present).
     """
     debug = bool(kwargs.get("debug", False))
+    use_full = bool(kwargs.get("full", True))
     torch.manual_seed(seed)
     device = torch.device(device if torch.cuda.is_available() else "cpu")
 
-    x = x.to(device)
-    y = y.to(device)
-
-    classes = torch.unique(y).tolist()
+    y_cpu = y.detach().cpu()
+    classes = torch.unique(y_cpu).tolist()
+    if not classes:
+        return x.detach().cpu().clone(), y_cpu.clone()
     num_classes = max(int(c) for c in classes) + 1
 
     dataset_name = "cifar100"
@@ -123,13 +124,148 @@ def distill_dataset(
     # Otherwise, fall back to the original 224px RDED recipe.
     if dataset_name.lower() in ("cifar100", "cifar-100", "cifar10", "cifar-10"):
         input_size = 32
-        num_crop = 5
-        factor = 2  # 2x2 mixing still yields 32x32 outputs
+        num_crop = int(kwargs.get("num_crop", 5))
+        factor = int(kwargs.get("factor", 2))
     else:
         input_size = 224
-        num_crop = 5
-        factor = 2
+        num_crop = int(kwargs.get("num_crop", 5))
+        factor = int(kwargs.get("factor", 2))
     n_candidates = per_class * (factor ** 2)
+
+    def _distill_full(x_raw: torch.Tensor, y_raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if device.type != "cuda":
+            raise RuntimeError("Full RDED distillation requires CUDA.")
+        if device.index is not None:
+            torch.cuda.set_device(device.index)
+
+        from argparse import Namespace
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PIL import Image
+        from torchvision import transforms
+        from validation.utils import ImageFolder as RDEDImageFolder
+        from .main import init_images
+
+        def _to_uint8(img: torch.Tensor) -> torch.Tensor:
+            if img.dim() != 3:
+                raise ValueError("Expected image tensor [C,H,W].")
+            img = img.detach().cpu()
+            if img.shape[0] == 1:
+                img = img.repeat(3, 1, 1)
+            if img.dtype != torch.uint8:
+                img = img.float()
+                if img.max().item() <= 1.0 and img.min().item() >= 0.0:
+                    img = img * 255.0
+                img = img.clamp(0, 255).round().to(torch.uint8)
+            return img.permute(1, 2, 0)
+
+        from copy import deepcopy
+
+        cls_list = sorted(int(c) for c in classes)
+        counts = {c: int((y_raw == c).sum().item()) for c in cls_list}
+        if not counts:
+            return x_raw.clone(), y_raw.clone()
+        required = per_class * (factor ** 2)
+        mipc = int(kwargs.get("mipc", 0)) or max(required, min(counts.values()))
+        mipc = max(mipc, required)
+
+        teacher_use = deepcopy(teacher)
+
+        def _prune_head(model: nn.Module, class_ids: list[int]) -> None:
+            if hasattr(model, "fc") and isinstance(model.fc, nn.Linear):
+                old = model.fc
+                idx = torch.tensor(class_ids, dtype=torch.long, device=old.weight.device)
+                new = nn.Linear(old.in_features, len(class_ids), bias=old.bias is not None).to(old.weight.device)
+                new.weight.data.copy_(old.weight.data.index_select(0, idx))
+                if old.bias is not None:
+                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
+                model.fc = new
+                return
+            if hasattr(model, "classifier") and isinstance(model.classifier, nn.Linear):
+                old = model.classifier
+                idx = torch.tensor(class_ids, dtype=torch.long, device=old.weight.device)
+                new = nn.Linear(old.in_features, len(class_ids), bias=old.bias is not None).to(old.weight.device)
+                new.weight.data.copy_(old.weight.data.index_select(0, idx))
+                if old.bias is not None:
+                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
+                model.classifier = new
+                return
+            raise ValueError("Unsupported teacher head for class pruning.")
+
+        _prune_head(teacher_use, cls_list)
+        teacher_use.eval()
+        for p in teacher_use.parameters():
+            p.requires_grad = False
+
+        with TemporaryDirectory() as td:
+            td = Path(td)
+            train_dir = td / "train"
+            syn_dir = td / "syn"
+            train_dir.mkdir()
+            syn_dir.mkdir()
+
+            g = torch.Generator().manual_seed(seed)
+            for c in cls_list:
+                class_dir = train_dir / f"{c:05d}"
+                class_dir.mkdir()
+                idx = (y_raw == c).nonzero(as_tuple=True)[0].cpu()
+                if idx.numel() == 0:
+                    continue
+                if idx.numel() < mipc:
+                    reps = (mipc + idx.numel() - 1) // idx.numel()
+                    idx = idx.repeat(reps)
+                perm = torch.randperm(idx.numel(), generator=g)[:mipc]
+                idx = idx[perm]
+                for j, id_val in enumerate(idx.tolist()):
+                    img = _to_uint8(x_raw[id_val])
+                    Image.fromarray(img.numpy()).save(class_dir / f"img_{j:05d}.png")
+
+            args = Namespace(
+                classes=cls_list,
+                nclass=len(cls_list),
+                mipc=mipc,
+                ipc=per_class,
+                num_crop=num_crop,
+                input_size=input_size,
+                factor=factor,
+                syn_data_path=str(syn_dir),
+                train_dir=str(train_dir),
+                workers=0,
+            )
+            init_images(args, model=teacher_use)
+
+            syn_ds = RDEDImageFolder(
+                classes=list(range(len(cls_list))),
+                ipc=per_class,
+                mem=True,
+                shuffle=False,
+                root=str(syn_dir),
+                transform=transforms.ToTensor(),
+            )
+            xs, ys = [], []
+            for i in range(len(syn_ds)):
+                xi, yi = syn_ds[i]
+                xs.append(xi)
+                ys.append(cls_list[int(yi)])
+            if not xs:
+                return x_raw.clone(), y_raw.clone()
+            x_s = torch.stack(xs, dim=0)
+            y_s = torch.tensor(ys, dtype=torch.long)
+            return x_s, y_s
+
+    if use_full:
+        try:
+            x_s, y_s = _distill_full(x.detach().cpu(), y_cpu)
+            if debug:
+                uniq, counts = torch.unique(y_s, return_counts=True)
+                print(f"[RDED-API] distill done (full): x_s={tuple(x_s.shape)} counts={[(int(u), int(c)) for u,c in zip(uniq, counts)]}")
+            return x_s, y_s
+        except Exception as e:
+            if debug:
+                print(f"[RDED-API] full distill failed, falling back to in-memory: {e}")
+
+    x = x.to(device)
+    y = y.to(device)
 
     cropper = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)
 

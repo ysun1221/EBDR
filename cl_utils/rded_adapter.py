@@ -294,6 +294,8 @@ class RDEDDistiller:
             teacher_ckpt = cfg.get("teacher_ckpt", None)
             if teacher_ckpt is not None:
                 extra["teacher_ckpt"] = teacher_ckpt
+            extra["debug"] = cfg.get("debug", False)
+            extra["full"] = cfg.get("full", True)
             return fn(
                 x, y,
                 per_class=per_class,

@@ -1,0 +1,4 @@
+============================================================
+[RUN] er_rded_buf4000_rded10
+[CMD] python main.py --model er-rded --dataset seq-tinyimg --buffer_size 4000 --batch_size 128 --minibatch_size 128 --lr 0.03 --n_epochs 20 --seed 1 --base_path /home/liyan/datasets --num_workers 4 --device cuda:0 --savecheck task --rded_root /home/liyan/RDED_CL/RDED_CL/mammoth/../RDED --rded_per_class 10 --rded_iters 2000 --rded_lr 0.05 --rded_augment 1 --rded_gather_bs 256 --rded_gather_workers 4 --teacher_ckpt /home/liyan/RDED_CL/RDED_CL/teacher_checkpoints/tinyimg_processed_resnet34_teacher0_best_71.55.pth
+------------------------------------------------------------

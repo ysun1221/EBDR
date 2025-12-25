@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from .er import Er
 from utils.buffer import Buffer
+from utils.protected_buffer import ProtectedBuffer
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
@@ -42,6 +43,22 @@ class ErRDED(Er):
     def __init__(self, backbone, loss, args, transform, dataset=None):
         super().__init__(backbone, loss, args, transform, dataset=dataset)
         assert isinstance(self.buffer, Buffer)
+
+        # Replace default buffer with a protected buffer to pin distilled samples.
+        if not isinstance(self.buffer, ProtectedBuffer):
+            strategy = getattr(self.args, "sample_selection_strategy", "reservoir")
+            extra = {}
+            if strategy == "abs":
+                ds = getattr(self, "dataset", None)
+                if ds is None:
+                    raise ValueError("ABS sampling requires a dataset to be provided.")
+                extra["dataset"] = ds
+            self.buffer = ProtectedBuffer(
+                self.args.buffer_size,
+                device=getattr(self, "device", "cpu"),
+                sample_selection_strategy=strategy,
+                **extra,
+            )
 
         self._rded_per_class = int(args.rded_per_class)
         self._rded_identity = bool(getattr(args, "rded_identity", False))
@@ -225,11 +242,43 @@ class ErRDED(Er):
         xs_add = xs.detach().to(self.buffer.device, non_blocking=True)
         ys_add = ys.detach().to(self.buffer.device, non_blocking=True)
 
-        class_ids = torch.unique(ys_add).tolist()
-        wrote = self.buffer.replace_within_classes(xs_add, ys_add, class_ids=class_ids, shuffle=True)
+        current_filled = getattr(self.buffer, "_protected_filled", 0)
+        target_protected = current_filled + xs_add.shape[0]
+        if target_protected > self.buffer.buffer_size:
+            if self._rded_debug:
+                print(f"[ErRDED-DEBUG] protected region ({target_protected}) exceeds buffer size ({self.buffer.buffer_size}); clamping.")
+            target_protected = self.buffer.buffer_size
+        self.buffer.set_protected_size(target_protected)
 
+        perm = torch.randperm(xs_add.shape[0], device=xs_add.device)
+        xs_add = xs_add[perm]
+        ys_add = ys_add[perm]
+
+        self.buffer.add_data_protected(examples=xs_add, labels=ys_add)
+        wrote = min(xs_add.shape[0], target_protected - current_filled)
+
+        class_ids = torch.unique(ys_add).tolist()
         if self._rded_debug:
-            print(f"[ErRDED-DEBUG] end_task: wrote={wrote} xs={tuple(xs_add.shape)} classes={sorted(set(int(c) for c in class_ids))} buffer_len={len(self.buffer)}")
+            print(f"[ErRDED-DEBUG] end_task: protected_wrote={wrote} xs={tuple(xs_add.shape)} classes={sorted(set(int(c) for c in class_ids))} buffer_len={len(self.buffer)} protected_size={self.buffer.protected_size} filled={getattr(self.buffer, '_protected_filled', None)}")
+            # Debug per-class counts for protected vs unprotected regions
+            try:
+                def _counts(t: torch.Tensor):
+                    if t is None or t.numel() == 0:
+                        return {}
+                    uniq, cnt = torch.unique(t, return_counts=True)
+                    return {int(k): int(v) for k, v in zip(uniq, cnt)}
+
+                total_filled = len(self.buffer)
+                prot_filled = min(getattr(self.buffer, "_protected_filled", 0), self.buffer.protected_size)
+
+                labels_tensor = getattr(self.buffer, "labels", None)
+                if labels_tensor is not None:
+                    labels_cpu = labels_tensor.detach().cpu()
+                    prot_counts = _counts(labels_cpu[:prot_filled])
+                    unprot_counts = _counts(labels_cpu[self.buffer.protected_size:total_filled])
+                    print(f"[ErRDED-DEBUG] counts: protected={prot_counts} unprotected={unprot_counts}")
+            except Exception as e:
+                print(f"[ErRDED-DEBUG] count computation failed: {e}")
 
         try:
             super().end_task(dataset)
