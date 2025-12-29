@@ -21,6 +21,12 @@ class RDEDDistiller:
             rded_root or os.environ.get("RDED_ROOT", "")
         ).resolve() if (rded_root or os.environ.get("RDED_ROOT")) else None
         self.main_py_rel = main_py_rel
+        if self.rded_root is not None:
+            for extra in (self.rded_root, self.rded_root / "RDED"):
+                if extra.exists():
+                    ep = extra.as_posix()
+                    if ep not in sys.path:
+                        sys.path.insert(0, ep)
         self.backend = backend or self._resolve_backend()
 
     @torch.no_grad()
@@ -184,10 +190,9 @@ class RDEDDistiller:
                 "seed": int(self.cfg.get("seed", 1)),
                 "device": str(device),
             }
-            #new
-            teacher_ckpt = self.cfg.get("teacher_ckpt", None)
-            if teacher_ckpt is not None:
-                cfg_min["teacher_ckpt"] = str(teacher_ckpt)
+            for opt_key in ("teacher_ckpt", "factor", "num_crop", "mipc", "full", "debug"):
+                if opt_key in self.cfg:
+                    cfg_min[opt_key] = self.cfg[opt_key]
 
             cfg_json = (td / "cfg.json")
             cfg_json.write_text(json.dumps(cfg_min))
@@ -207,7 +212,11 @@ class RDEDDistiller:
 
             env = os.environ.copy()
             env["RDED_ROOT"] = str(self.rded_root)
-            env["PYTHONPATH"] = f"{env.get('PYTHONPATH','')}{os.pathsep}{str(self.rded_root)}"
+            py_paths = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+            py_paths.insert(0, str(self.rded_root))
+            if (self.rded_root / "RDED").exists():
+                py_paths.insert(0, str(self.rded_root / "RDED"))
+            env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(py_paths))
 
             proc = subprocess.run(
                 cmd,
@@ -250,6 +259,7 @@ class RDEDDistiller:
                 sys.path.insert(0, r)
 
         candidates = [
+            ("RDED.synthesize.api", "distill_dataset"),
             ("synthesize.api", "distill_dataset"),
             ("scripts.api", "distill_dataset"),
             ("api", "distill_dataset"),

@@ -4,12 +4,23 @@ import sys
 from typing import Any, Dict, Optional, List
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from .er import Er
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
+try:
+    from RDED.validation.utils_lib import mix_aug as rded_mix_aug, ShufflePatches
+except Exception:
+    from validation.utils_lib import mix_aug as rded_mix_aug, ShufflePatches
+try:
+    from RDED.synthesize.utils_lib import load_model as rded_load_model
+except Exception:
+    from synthesize.utils_lib import load_model as rded_load_model
+from argparse import Namespace
+import torchvision.models as tv_models
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
@@ -38,6 +49,14 @@ class ErRDED(Er):
         g.add_argument("--teacher_ckpt", type=str, default=None)
         g.add_argument("--rded_identity", action="store_true")
         g.add_argument("--rded_debug", action="store_true")
+        g.add_argument("--kd_replay", type=int, default=0, help="Enable RDED-style reconstructed label KD during replay.")
+        g.add_argument("--kd_on_replay_only", type=int, default=1, help="Apply KD only on replay samples (1) or all (0).")
+        g.add_argument("--kd_temperature", type=float, default=20.0, help="Temperature for KD softmax/log-softmax.")
+        g.add_argument("--kd_mix_type", type=str, default="cutmix", choices=["mixup", "cutmix", "none"])
+        g.add_argument("--kd_mixup", type=float, default=0.8, help="Mixup alpha.")
+        g.add_argument("--kd_cutmix", type=float, default=1.0, help="Cutmix alpha.")
+        g.add_argument("--kd_loss_weight", type=float, default=1.0, help="Weight for KD loss when combining with CE.")
+        g.add_argument("--kd_shuffle_patches", type=int, default=0, help="If >0, apply ShufflePatches with this factor before mix_aug.")
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
@@ -63,6 +82,18 @@ class ErRDED(Er):
         self._rded_per_class = int(args.rded_per_class)
         self._rded_identity = bool(getattr(args, "rded_identity", False))
         self._rded_debug = bool(getattr(args, "rded_debug", False))
+        self._kd_enabled = bool(getattr(args, "kd_replay", False))
+        self._kd_on_replay_only = bool(getattr(args, "kd_on_replay_only", True))
+        self._kd_temperature = float(getattr(args, "kd_temperature", 20.0))
+        self._kd_mix_cfg = Namespace(
+            mix_type=(args.kd_mix_type if args.kd_mix_type != "none" else None),
+            mixup=float(getattr(args, "kd_mixup", 0.0)),
+            cutmix=float(getattr(args, "kd_cutmix", 0.0)),
+        )
+        self._kd_shuffle = ShufflePatches(int(args.kd_shuffle_patches)) if int(getattr(args, "kd_shuffle_patches", 0)) > 0 else None
+        self._kd_loss_weight = float(getattr(args, "kd_loss_weight", 1.0))
+        self._kd_criterion = nn.KLDivLoss(reduction="batchmean")
+        self._teacher_model: Optional[nn.Module] = None
 
         cfg: Dict[str, Any] = dict(
             iters=int(args.rded_iters),
@@ -158,6 +189,75 @@ class ErRDED(Er):
             return []
         y_all = torch.cat(ys)
         return sorted(torch.unique(y_all).tolist())
+
+    def _get_device(self) -> torch.device:
+        if hasattr(self, "device"):
+            return torch.device(self.device)
+        return next(self.net.parameters()).device
+
+    def _build_teacher_from_ckpt(self, device: torch.device) -> Optional[nn.Module]:
+        ckpt_path = getattr(self.args, "teacher_ckpt", None)
+        if not ckpt_path:
+            return None
+        ckpt = torch.load(ckpt_path, map_location=device)
+        arch = ckpt.get("arch", "resnet18")
+        dataset_name = ckpt.get("dataset", "cifar100")
+        num_classes = int(ckpt.get("num_classes", getattr(self, "num_classes", 100)))
+
+        if arch == "resnet18":
+            teacher = tv_models.resnet18(weights=None)
+        elif arch == "resnet34":
+            teacher = tv_models.resnet34(weights=None)
+        else:
+            # Fallback to generic loader if arch is custom
+            teacher = rded_load_model(model_name=arch, dataset=dataset_name, pretrained=False, classes=list(range(num_classes)))
+
+        # CIFAR-style stem when applicable
+        if hasattr(teacher, "conv1"):
+            teacher.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        if hasattr(teacher, "maxpool"):
+            teacher.maxpool = nn.Identity()
+        if hasattr(teacher, "fc"):
+            teacher.fc = nn.Linear(teacher.fc.in_features, num_classes)
+
+        state = ckpt["model_state"] if "model_state" in ckpt else ckpt
+        teacher.load_state_dict(state)
+        teacher.to(device)
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad = False
+        return teacher
+
+    def _get_teacher_model(self, device: torch.device) -> Optional[nn.Module]:
+        if self._teacher_model is None:
+            self._teacher_model = self._build_teacher_from_ckpt(device)
+        else:
+            # ensure device is synced in case trainer moves devices
+            cur_dev = next(self._teacher_model.parameters()).device
+            if cur_dev != device:
+                self._teacher_model = self._teacher_model.to(device)
+        return self._teacher_model
+
+    def _compute_kd_loss(self, mix_inputs: torch.Tensor, temperature: float) -> Optional[torch.Tensor]:
+        device = mix_inputs.device
+        teacher = self._get_teacher_model(device)
+        if teacher is None:
+            if self._rded_debug:
+                print("[ErRDED-DEBUG] KD enabled but no teacher model available; skipping KD step.")
+            return None
+
+        with torch.no_grad():
+            soft_mix_label = F.softmax(teacher(mix_inputs) / temperature, dim=1)
+
+        student_logits = self.net(mix_inputs)
+        soft_pred_mix_label = F.log_softmax(student_logits / temperature, dim=1)
+        kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
+
+        if self._rded_debug:
+            sums = soft_mix_label.sum(dim=1)
+            print(f"[ErRDED-DEBUG] KD soft labels: shape={tuple(soft_mix_label.shape)} min={float(soft_mix_label.min()):.4f} max={float(soft_mix_label.max()):.4f} sum_mean={float(sums.mean()):.4f}")
+
+        return kd_loss
 
     def end_task(self, dataset) -> None:
         device = next(self.net.parameters()).device
@@ -287,4 +387,47 @@ class ErRDED(Er):
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
         kwargs.pop("task_id", None)
-        return super().observe(inputs, labels, not_aug_inputs, epoch=epoch, **kwargs)
+
+        device = self._get_device()
+        real_inputs, real_labels = inputs, labels
+        real_batch_size = real_inputs.shape[0]
+
+        self.opt.zero_grad()
+
+        buf_inputs = buf_labels = None
+        if not self.buffer.is_empty():
+            buf_inputs, buf_labels = self.buffer.get_data(
+                self.args.minibatch_size, transform=self.transform, device=device
+            )
+
+        if buf_inputs is not None:
+            train_inputs = torch.cat((real_inputs, buf_inputs), dim=0)
+            train_labels = torch.cat((real_labels, buf_labels), dim=0)
+        else:
+            train_inputs, train_labels = real_inputs, real_labels
+
+        outputs = self.net(train_inputs)
+        ce_loss = self.loss(outputs, train_labels)
+
+        kd_loss = None
+        if self._kd_enabled:
+            kd_source_inputs = buf_inputs if (self._kd_on_replay_only and buf_inputs is not None and buf_inputs.numel() > 0) else train_inputs
+            if kd_source_inputs is not None and kd_source_inputs.numel() > 0:
+                mix_inputs = kd_source_inputs
+                if self._kd_shuffle is not None:
+                    mix_inputs = self._kd_shuffle(mix_inputs)
+                mix_inputs, _, _, _ = rded_mix_aug(mix_inputs, self._kd_mix_cfg, device=kd_source_inputs.device)
+                if self._rded_debug:
+                    print(f"[ErRDED-DEBUG] KD mix: source_shape={tuple(kd_source_inputs.shape)} mixed_shape={tuple(mix_inputs.shape)} mix_type={self._kd_mix_cfg.mix_type} temp={self._kd_temperature}")
+                kd_loss = self._compute_kd_loss(mix_inputs, self._kd_temperature)
+
+        total_loss = ce_loss
+        if kd_loss is not None:
+            total_loss = total_loss + self._kd_loss_weight * kd_loss
+
+        total_loss.backward()
+        self.opt.step()
+
+        self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
+
+        return float(total_loss.item())

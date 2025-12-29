@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .utils import (
+from .utils_lib import (
     MultiRandomCrop,
     normalize,
     denormalize,
@@ -143,7 +143,10 @@ def distill_dataset(
         from tempfile import TemporaryDirectory
         from PIL import Image
         from torchvision import transforms
-        from validation.utils import ImageFolder as RDEDImageFolder
+        try:
+            from RDED.validation.utils import ImageFolder as RDEDImageFolder
+        except Exception:
+            from validation.utils import ImageFolder as RDEDImageFolder
         from .main import init_images
 
         def _to_uint8(img: torch.Tensor) -> torch.Tensor:
@@ -312,14 +315,21 @@ def distill_dataset(
         patches = []
         for img in real_c:
             pcs = cropper(img)
+            if pcs.dim() != 4:
+                raise ValueError(f"MultiRandomCrop expected [m,3,h,w], got {tuple(pcs.shape)}")
             patches.append(pcs)
 
         patches = torch.stack(patches, dim=0)
+        if patches.dim() != 5:
+            raise ValueError(f"Patches must be 5D [mipc,m,3,h,w], got {tuple(patches.shape)}")
         Nc = patches.shape[0]
 
         labels_c = torch.full((Nc,), int(c), dtype=torch.long, device=device)
 
         patches = (patches - mean_t) / std_t
+
+        if debug:
+            print(f"[RDED-API] selector input class {c}: patches={tuple(patches.shape)} labels={tuple(labels_c.shape)} n={n_candidates} m={num_crop}")
 
         selected = selector(
             n_candidates,
@@ -328,9 +338,12 @@ def distill_dataset(
             labels_c,
             input_size,
             m=num_crop,
+            device=device,
         )
 
         avail = selected.shape[0]
+        if debug:
+            print(f"[RDED-API] selector output class {c}: selected={avail} need_patches={per_class * (factor * factor)}")
         need_patches = per_class * (factor * factor)
         if avail < factor * factor:
             if debug:

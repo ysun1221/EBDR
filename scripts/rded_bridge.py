@@ -1,8 +1,10 @@
 #RDED_CL/scripts/rded_bridge
 import argparse
 import json
+import random
 from pathlib import Path
 import sys
+import numpy as np
 import torch
 
 
@@ -21,6 +23,13 @@ def parse_args():
 def main():
     args = parse_args()
 
+    rded_root = Path(args.rded_root).resolve() if args.rded_root else Path(__file__).resolve().parent.parent
+    for extra in (rded_root, rded_root / "RDED"):
+        if extra.exists():
+            ep = extra.as_posix()
+            if ep not in sys.path:
+                sys.path.insert(0, ep)
+
     x = torch.load(args.inputs, map_location="cpu")
     y = torch.load(args.labels, map_location="cpu")
 
@@ -32,27 +41,30 @@ def main():
     cfg_path = Path(args.cfg_json)
     cfg = json.loads(cfg_path.read_text())
     seed = int(cfg.get("seed", 1))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
-    g = torch.Generator().manual_seed(seed)
-    m = max(int(args.per_class), 1)
+    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
 
-    classes = torch.unique(y).tolist()
-    x_s_list, y_s_list = [], []
-    for c in classes:
-        idx = (y == c).nonzero(as_tuple=True)[0]
-        if idx.numel() == 0:
-            continue
-        take = idx[torch.randperm(idx.numel(), generator=g)[:min(m, idx.numel())]]
-        x_s_list.append(x[take])
-        y_s_list.append(y[take])
+    try:
+        from RDED.synthesize.api import distill_dataset
+    except Exception:
+        from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
 
-    if x_s_list:
-        x_s = torch.cat(x_s_list, dim=0)
-        y_s = torch.cat(y_s_list, dim=0)
-    else:
-        k = min(m, x.shape[0])
-        take = torch.randperm(x.shape[0], generator=g)[:k]
-        x_s, y_s = x[take], y[take]
+    extra_kwargs = {}
+    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "full", "num_crop", "factor", "mipc", "debug"):
+        if key in cfg:
+            extra_kwargs[key] = cfg[key]
+
+    x_s, y_s = distill_dataset(
+        x,
+        y,
+        per_class=int(args.per_class),
+        device=str(device),
+        **extra_kwargs,
+    )
 
     torch.save(x_s, args.out_x)
     torch.save(y_s, args.out_y)
