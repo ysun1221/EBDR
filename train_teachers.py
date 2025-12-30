@@ -8,7 +8,6 @@
 import argparse
 import os
 import random
-import sys
 from dataclasses import dataclass
 from typing import Tuple, Optional, Dict, Any
 
@@ -31,31 +30,6 @@ def set_seed(seed: int):
 
 
 # -------------------------
-# CIFAR stats
-# -------------------------
-def cifar_stats(dataset_name: str):
-    name = dataset_name.lower()
-    if name == "cifar100":
-        mean = (0.5071, 0.4867, 0.4408)
-        std = (0.2675, 0.2565, 0.2761)
-        num_classes = 100
-    elif name == "cifar10":
-        mean = (0.4914, 0.4822, 0.4465)
-        std = (0.2470, 0.2435, 0.2616)
-        num_classes = 10
-    else:
-        raise ValueError("dataset must be cifar10 or cifar100")
-    return mean, std, num_classes
-
-
-def rded_stats():
-    # ImageNet normalization used by the upstream RDED validation code
-    mean = (0.485, 0.456, 0.406)
-    std = (0.229, 0.224, 0.225)
-    return mean, std
-
-
-# -------------------------
 # Model
 # -------------------------
 def build_model(arch: str, num_classes: int, device: torch.device) -> nn.Module:
@@ -64,17 +38,12 @@ def build_model(arch: str, num_classes: int, device: torch.device) -> nn.Module:
         model = models.resnet18(weights=None)
     elif arch == "resnet34":
         model = models.resnet34(weights=None)
-    elif arch == "resnet18_modified":
-        model = models.resnet18(weights=None)
-    elif arch == "resnet101_modified":
-        model = models.resnet101(weights=None)
     else:
-        raise ValueError("Only resnet18/resnet34/resnet18_modified/resnet101_modified supported to match RDED.")
+        raise ValueError("Only resnet18/resnet34 supported (to match your RDED api).")
 
-    # Apply CIFAR stem only for modified variants; keep default stem for resnet18/34 to mirror official weights.
-    if arch in {"resnet18_modified", "resnet101_modified"}:
-        model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        model.maxpool = nn.Identity()
+    # CIFAR stem
+    model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    model.maxpool = nn.Identity()
     model.fc = nn.Linear(model.fc.in_features, num_classes)
     return model.to(device)
 
@@ -82,11 +51,17 @@ def build_model(arch: str, num_classes: int, device: torch.device) -> nn.Module:
 # -------------------------
 # Augmentations
 # -------------------------
-def build_transforms(dataset_name: str, use_randaug: bool, randaug_n: int, randaug_m: int, use_rded_norm: bool):
-    if use_rded_norm:
-        mean, std = rded_stats()
-    else:
-        mean, std, _ = cifar_stats(dataset_name)
+
+def rded_stats():
+    # ImageNet normalization used by RDED validation
+    mean = (0.485, 0.456, 0.406)
+    std  = (0.229, 0.224, 0.225)
+    return mean, std
+
+
+def build_transforms(dataset_name: str, use_randaug: bool, randaug_n: int, randaug_m: int):
+    # Always use ImageNet normalization to match official RDED validation
+    mean, std = rded_stats()
     normalize = transforms.Normalize(mean=mean, std=std)
 
     aug_list = [
@@ -131,10 +106,17 @@ def make_dataloaders(
     use_randaug: bool,
     randaug_n: int,
     randaug_m: int,
-    use_rded_norm: bool,
     pin_memory: bool = True,
 ) -> Tuple[DataLoader, DataLoader, int, Dict[str, Any]]:
-    mean, std, num_classes = cifar_stats(dataset_name)
+    # RDED expects ImageNet normalization even for CIFAR; keep mean/std fixed.
+    mean, std = rded_stats()
+    name = dataset_name.lower()
+    if name == "cifar100":
+        num_classes = 100
+    elif name == "cifar10":
+        num_classes = 10
+    else:
+        raise ValueError("dataset must be cifar10 or cifar100")
 
     # base dataset with transform=None so we can apply different transforms per split
     ds_class = datasets.CIFAR100 if dataset_name.lower() == "cifar100" else datasets.CIFAR10
@@ -150,7 +132,7 @@ def make_dataloaders(
     train_idx = list(train_subset)
     val_idx = list(val_subset)
 
-    train_tf, val_tf = build_transforms(dataset_name, use_randaug, randaug_n, randaug_m, use_rded_norm)
+    train_tf, val_tf = build_transforms(dataset_name, use_randaug, randaug_n, randaug_m)
     train_ds = TransformSubset(base, train_idx, train_tf)
     val_ds = TransformSubset(base, val_idx, val_tf)
 
@@ -350,21 +332,32 @@ def make_lr_lambda(total_epochs: int, warmup_epochs: int):
 
 def save_ckpt(
     path: str,
-    obj: Dict[str, Any],
+    model_state: Dict[str, torch.Tensor],
+    arch: str,
+    dataset: str,
+    num_classes: int,
+    val_acc: float,
+    seed: int,
+    extra: Optional[Dict[str, Any]] = None,
 ):
+    obj = {
+        "model_state": model_state,
+        "arch": arch,
+        "dataset": dataset,
+        "num_classes": int(num_classes),
+        "val_acc": float(val_acc),
+        "seed": int(seed),
+    }
+    if extra:
+        obj.update(extra)
     torch.save(obj, path)
-
-
-def save_pretrain_for_rded(path: str, model_state: Dict[str, torch.Tensor]) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    torch.save({"model": model_state}, path)
 
 
 def main():
     parser = argparse.ArgumentParser("Train strong teacher model(s) for RDED on CIFAR-10/100.")
     parser.add_argument("--dataset", type=str, default="cifar100", choices=["cifar10", "cifar100"])
     parser.add_argument("--data_root", type=str, default="./data")
-    parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "resnet34", "resnet18_modified", "resnet101_modified"])
+    parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "resnet34"])
     parser.add_argument("--num_teachers", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--warmup_epochs", type=int, default=5)
@@ -392,7 +385,6 @@ def main():
     # EMA upgrades
     parser.add_argument("--ema", action="store_true", help="Enable EMA of weights for evaluation.")
     parser.add_argument("--ema_decay", type=float, default=0.999)
-    parser.add_argument("--rded_norm", action="store_true", help="Use ImageNet mean/std to match RDED validation normalization.")
 
     # Final retrain on full train set (recommended)
     parser.add_argument(
@@ -421,13 +413,9 @@ def main():
         use_randaug=args.randaug,
         randaug_n=args.randaug_n,
         randaug_m=args.randaug_m,
-        use_rded_norm=bool(args.rded_norm),
         pin_memory=True,
     )
     print(f"Data split: train={info['n_train']} val={info['n_val']} num_classes={num_classes}")
-
-    pretrain_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RDED", "data", "pretrain_models")
-    os.makedirs(pretrain_dir, exist_ok=True)
 
     global_best_acc = -1.0
     global_best_path = None
@@ -471,14 +459,16 @@ def main():
 
             # Evaluate either raw model or EMA-smoothed model
             if ema is not None:
-                # copy model to eval state without destroying training weights:
+                # copy model to eval state without destroying training weights
                 eval_model = build_model(args.arch, num_classes, device)
                 eval_model.load_state_dict(model.state_dict())
                 ema.apply_to(eval_model)
                 va_loss, va_acc = evaluate(eval_model, val_loader, criterion, device)
+                eval_state = {kk: vv.detach().cpu() for kk, vv in eval_model.state_dict().items()}
                 del eval_model
             else:
                 va_loss, va_acc = evaluate(model, val_loader, criterion, device)
+                eval_state = {kk: vv.detach().cpu() for kk, vv in model.state_dict().items()}
 
             scheduler.step()
 
@@ -492,22 +482,22 @@ def main():
             if va_acc > best_val_acc:
                 best_val_acc = va_acc
                 best_epoch = epoch + 1
-                # Save *raw* model weights; EMA improves eval, but you want a real state_dict
-                best_state = {kk: vv.detach().cpu() for kk, vv in model.state_dict().items()}
+                # save the evaluated weights (EMA-applied when enabled)
+                best_state = eval_state
 
-        meta_path = os.path.join(
+        ckpt_path = os.path.join(
             args.save_dir,
-            f"{args.dataset}_{args.arch}_teacher{k}_meta.pth",
+            f"{args.dataset}_{args.arch}_teacher{k}_best_{best_val_acc:.2f}.pth",
         )
         save_ckpt(
-            meta_path,
-            {
-                "model_state": best_state,
-                "arch": args.arch,
-                "dataset": args.dataset,
-                "num_classes": num_classes,
-                "val_acc": float(best_val_acc),
-                "seed": int(teacher_seed),
+            ckpt_path,
+            model_state=best_state,
+            arch=args.arch,
+            dataset=args.dataset,
+            num_classes=num_classes,
+            val_acc=float(best_val_acc),
+            seed=teacher_seed,
+            extra={
                 "best_epoch": int(best_epoch),
                 "train_size": int(info["n_train"]),
                 "val_size": int(info["n_val"]),
@@ -525,11 +515,11 @@ def main():
                 "momentum": float(args.momentum),
             },
         )
-        print(f"Saved teacher{k} metadata (val_acc={best_val_acc:.2f}%) -> {meta_path}")
+        print(f"Saved teacher{k} best_val_acc={best_val_acc:.2f}% -> {ckpt_path}")
 
         if best_val_acc > global_best_acc:
             global_best_acc = best_val_acc
-            global_best_path = meta_path
+            global_best_path = ckpt_path
             global_best_idx = k
             global_best_state = best_state
 
@@ -546,7 +536,7 @@ def main():
 
         # full train loader with train transforms
         ds_class = datasets.CIFAR100 if args.dataset.lower() == "cifar100" else datasets.CIFAR10
-        train_tf, _ = build_transforms(args.dataset, args.randaug, args.randaug_n, args.randaug_m, bool(args.rded_norm))
+        train_tf, _ = build_transforms(args.dataset, args.randaug, args.randaug_n, args.randaug_m)
         full_train = ds_class(root=args.data_root, train=True, download=True, transform=train_tf)
         full_loader = DataLoader(
             full_train, batch_size=args.batch_size, shuffle=True,
@@ -584,53 +574,19 @@ def main():
 
         # Save final full-train checkpoint (no val_acc available)
         final_state = {kk: vv.detach().cpu() for kk, vv in model.state_dict().items()}
-        final_pretrain_path = os.path.join(pretrain_dir, f"{args.dataset}_{args.arch}.pth")
-        save_pretrain_for_rded(final_pretrain_path, final_state)
-
-        final_meta_path = os.path.join(args.save_dir, f"{args.dataset}_{args.arch}_FINAL_FULLTRAIN_meta.pth")
+        final_path = os.path.join(args.save_dir, f"{args.dataset}_{args.arch}_FINAL_FULLTRAIN.pth")
         save_ckpt(
-            final_meta_path,
-            {
-                "model_state": final_state,
-                "arch": args.arch,
-                "dataset": args.dataset,
-                "num_classes": num_classes,
-                "val_acc": float(global_best_acc),
-                "seed": int(args.seed) + 10_000 + int(global_best_idx),
-                "final_full_train": True,
-            },
-        )
-        print(f"Saved FINAL full-train teacher for RDED -> {final_pretrain_path}")
-        print(f"Metadata saved -> {final_meta_path}")
-    else:
-        if global_best_state is not None:
-            pretrain_path = os.path.join(pretrain_dir, f"{args.dataset}_{args.arch}.pth")
-            save_pretrain_for_rded(pretrain_path, global_best_state)
-            print(f"Saved best teacher checkpoint for RDED -> {pretrain_path}")
-
-    # Sanity test: load via official RDED loader
-    cwd_old = os.getcwd()
-    try:
-        rded_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RDED")
-        os.chdir(rded_root)
-        sys.path.insert(0, rded_root)
-        from synthesize.utils import load_model as rded_load_model
-
-        model_test = rded_load_model(
-            model_name=args.arch,
+            final_path,
+            model_state=final_state,
+            arch=args.arch,
             dataset=args.dataset,
-            pretrained=True,
-            classes=list(range(num_classes)),
+            num_classes=num_classes,
+            val_acc=float(global_best_acc),  # keep best val from selection as metadata
+            seed=int(args.seed) + 10_000 + int(global_best_idx),
+            extra={"final_full_train": True},
         )
-        model_test.eval()
-        dummy = torch.zeros(1, 3, 32, 32)
-        with torch.no_grad():
-            out = model_test(dummy)
-        print(f"[sanity] Loaded via RDED loader; output shape {tuple(out.shape)}")
-    except Exception as e:
-        print(f"[sanity] RDED load_model test failed: {e}")
-    finally:
-        os.chdir(cwd_old)
+        print(f"Saved FINAL full-train teacher -> {final_path}")
+        print("Use this FINAL_FULLTRAIN.pth as --teacher_ckpt for RDED.")
 
 
 if __name__ == "__main__":

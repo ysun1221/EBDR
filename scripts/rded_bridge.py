@@ -48,23 +48,37 @@ def main():
 
     device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
 
+    # Some upstream modules parse sys.argv on import; sanitize argv to avoid
+    # our caller's CLI flags being mis-read.
+    old_argv = sys.argv
+    sys.argv = [old_argv[0]]
     try:
-        from RDED.synthesize.api import distill_dataset
-    except Exception:
-        from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
+        try:
+            from RDED.synthesize.api import distill_dataset
+        except Exception:
+            from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
+    finally:
+        sys.argv = old_argv
 
     extra_kwargs = {}
     for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "full", "num_crop", "factor", "mipc", "debug"):
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
-    x_s, y_s = distill_dataset(
-        x,
-        y,
-        per_class=int(args.per_class),
-        device=str(device),
-        **extra_kwargs,
-    )
+    # Some downstream imports (e.g., RDED/argument.py) also parse sys.argv
+    # when distill_dataset executes. Keep argv clean for the duration.
+    old_argv = sys.argv
+    sys.argv = [old_argv[0]]
+    try:
+        x_s, y_s = distill_dataset(
+            x,
+            y,
+            per_class=int(args.per_class),
+            device=str(device),
+            **extra_kwargs,
+        )
+    finally:
+        sys.argv = old_argv
 
     torch.save(x_s, args.out_x)
     torch.save(y_s, args.out_y)
@@ -72,3 +86,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    

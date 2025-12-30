@@ -1,10 +1,12 @@
 # RDED/synthesize/api.py
 from __future__ import annotations
 from typing import Dict, Any, Tuple, Optional
+import inspect
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision.models.resnet import ResNet
 
 from .utils_lib import (
     MultiRandomCrop,
@@ -13,10 +15,11 @@ from .utils_lib import (
     selector,
     mix_images,
     load_model,
+    batched_forward,
+    pad,
 )
 
 
-@torch.no_grad()
 def distill_dataset(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -29,6 +32,7 @@ def distill_dataset(
     teacher_ckpt: Optional[str] = None,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    print("[api] ENTER distill_dataset grad_enabled:", torch.is_grad_enabled())
     """
     Original-style RDED synthesis, but working directly on tensors.
 
@@ -55,6 +59,11 @@ def distill_dataset(
     """
     debug = bool(kwargs.get("debug", False))
     use_full = bool(kwargs.get("full", True))
+    print(f"[api] use_full={use_full} device={device} teacher_ckpt={teacher_ckpt} debug={debug}")
+
+    select_strategy = str(kwargs.get("select_strategy", "mixed")).lower()
+    selector_bs = int(kwargs.get("selector_bs", 256))
+    purity_filter = bool(kwargs.get("purity_filter", True))
     torch.manual_seed(seed)
     device = torch.device(device if torch.cuda.is_available() else "cpu")
 
@@ -72,6 +81,7 @@ def distill_dataset(
         arch = ckpt.get("arch", "resnet18")
         dataset_name = ckpt.get("dataset", dataset_name)
         n_cls_ckpt = int(ckpt.get("num_classes", num_classes))
+        print(f"[api] Loaded teacher_ckpt arch={arch} dataset={dataset_name} num_classes={n_cls_ckpt} path={teacher_ckpt}")
 
         import torchvision.models as models
 
@@ -131,6 +141,7 @@ def distill_dataset(
         num_crop = int(kwargs.get("num_crop", 5))
         factor = int(kwargs.get("factor", 2))
     n_candidates = per_class * (factor ** 2)
+    num_crop_eff = num_crop if factor > 1 else 1  # avoid aggressive random resized crops when factor==1
 
     def _distill_full(x_raw: torch.Tensor, y_raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if device.type != "cuda":
@@ -254,9 +265,18 @@ def distill_dataset(
                 return x_raw.clone(), y_raw.clone()
             x_s = torch.stack(xs, dim=0)
             y_s = torch.tensor(ys, dtype=torch.long)
+            print("[api][return] x_s:", tuple(x_s.shape), x_s.dtype, float(x_s.min()), float(x_s.max()))
+            if isinstance(y_s, torch.Tensor):
+                print("[api][return] y_s:", tuple(y_s.shape), y_s.dtype,
+                    ("min/max", int(y_s.min()), int(y_s.max())) if y_s.dtype in (torch.int64, torch.int32, torch.int16) else
+                    ("row_sum_mean", float(y_s.sum(dim=-1).mean()) if y_s.dim() > 1 else None))
+            else:
+                print("[api][return] y_s is not tensor:", type(y_s))
+
             return x_s, y_s
 
     if use_full:
+        print("[api] TRY _distill_full() ...")
         try:
             x_s, y_s = _distill_full(x.detach().cpu(), y_cpu)
             if debug:
@@ -267,108 +287,92 @@ def distill_dataset(
             if debug:
                 print(f"[RDED-API] full distill failed, falling back to in-memory: {e}")
 
-    x = x.to(device)
-    y = y.to(device)
+    # ---------------------------
+    # Official-equivalent in-memory RDED synthesis fallback
+    # ---------------------------
+    x = x.detach().to(device)
+
+    if x.dtype == torch.uint8:
+        x = x.float().div(255.)
+    elif x.max() > 1.5:   # heuristic
+        x = x.float().div(255.)
+    x = x.clamp(0, 1)
+
+    y = y.detach().to(device)
+
+
+    # IMPORTANT: match official synthesize/main.py normalize (ImageNet stats),
+    # NOT CIFAR stats. You already import `normalize`/`denormalize` from utils_lib.
+    # This assumes x is in [0,1]. If your x is 0..255 uint8, convert first.
+
+    input_size = 32 if dataset_name.lower() in ("cifar100", "cifar-100", "cifar10", "cifar-10") else 224
+    num_crop = int(kwargs.get("num_crop", 5))
+    factor = int(kwargs.get("factor", 2))
+    mipc = int(kwargs.get("mipc", 0))  # optional: size of per-class candidate pool
+    if mipc <= 0:
+        # at least enough images to supply patches, but better to set mipc explicitly (e.g., 300)
+        mipc = max(300, per_class * (factor ** 2))
 
     cropper = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)
 
-    def _get_norm(dataset: str):
-        if dataset.lower() in ("cifar100", "cifar-100"):
-            mean = (0.5071, 0.4867, 0.4408)
-            std = (0.2675, 0.2565, 0.2761)
-        elif dataset.lower() in ("cifar10", "cifar-10"):
-            mean = (0.4914, 0.4822, 0.4465)
-            std = (0.2470, 0.2435, 0.2616)
-        else:
-            mean = (0.485, 0.456, 0.406)
-            std = (0.229, 0.224, 0.225)
-        m = torch.tensor(mean, device=device).view(1, 3, 1, 1)
-        s = torch.tensor(std, device=device).view(1, 3, 1, 1)
-        return m, s
+    syn_x_list: list[torch.Tensor] = []
+    syn_y_list: list[torch.Tensor] = []
 
-    mean_t, std_t = _get_norm(dataset_name)
-
-    syn_x_list = []
-    syn_y_list = []
-
-    if debug:
-        print(f"[RDED-API] distill start: classes={classes} per_class={per_class} input_size={input_size} num_crop={num_crop} factor={factor}")
+    # deterministic sampling
+    g = torch.Generator(device="cpu")
+    g.manual_seed(seed)
 
     for c in classes:
-        idx = (y == c).nonzero(as_tuple=True)[0]
-        if idx.numel() == 0:
+        c_int = int(c)
+        idx_c = (y == c_int).nonzero(as_tuple=True)[0]
+        if idx_c.numel() == 0:
             continue
 
-        real_c = x[idx]
+        # sample mipc real images for this class
+        idx_c_cpu = idx_c.detach().cpu()
+        if idx_c_cpu.numel() >= mipc:
+            perm = torch.randperm(idx_c_cpu.numel(), generator=g)[:mipc]
+            idx_take = idx_c_cpu[perm]
+        else:
+            # repeat if too few
+            reps = (mipc + idx_c_cpu.numel() - 1) // max(1, idx_c_cpu.numel())
+            idx_rep = idx_c_cpu.repeat(reps)[:mipc]
+            perm = torch.randperm(idx_rep.numel(), generator=g)
+            idx_take = idx_rep[perm]
 
-        # If this class has too few samples, repeat to ensure enough patches for target per_class
-        need_imgs = max(1, (per_class * (factor ** 2) + num_crop - 1) // max(1, num_crop))
-        if real_c.shape[0] < need_imgs:
-            reps = (need_imgs + real_c.shape[0] - 1) // max(1, real_c.shape[0])
-            real_c = real_c.repeat((reps, 1, 1, 1))[:need_imgs]
+        real_c = x[idx_take.to(device)]  # [mipc,3,H,W]
 
-        real_c = F.interpolate(
-            real_c, size=(input_size, input_size),
-            mode="bilinear", align_corners=False
-        )
+        # Ensure spatial size is input_size (official uses padding inside selector; ok if smaller)
+        if real_c.shape[-1] != input_size or real_c.shape[-2] != input_size:
+            real_c = F.interpolate(real_c, size=(input_size, input_size), mode="bilinear", align_corners=False)
 
-        patches = []
+        # Build patches tensor like official init_images():
+        # images: [mipc, num_crop, 3, s, s] where s = input_size//factor (from MultiRandomCrop)
+        patch_list = []
         for img in real_c:
-            pcs = cropper(img)
-            if pcs.dim() != 4:
-                raise ValueError(f"MultiRandomCrop expected [m,3,h,w], got {tuple(pcs.shape)}")
-            patches.append(pcs)
+            pcs = cropper(img)  # [num_crop,3,s,s]
+            pcs = normalize(pcs)  # apply ImageNet normalize (broadcast over batch dim)
+            patch_list.append(pcs)
+        images = torch.stack(patch_list, dim=0)  # [mipc, num_crop, 3, s, s]
 
-        patches = torch.stack(patches, dim=0)
-        if patches.dim() != 5:
-            raise ValueError(f"Patches must be 5D [mipc,m,3,h,w], got {tuple(patches.shape)}")
-        Nc = patches.shape[0]
+        labels = torch.full((images.shape[0],), c_int, dtype=torch.long, device=device)
 
-        labels_c = torch.full((Nc,), int(c), dtype=torch.long, device=device)
-
-        patches = (patches - mean_t) / std_t
-
-        if debug:
-            print(f"[RDED-API] selector input class {c}: patches={tuple(patches.shape)} labels={tuple(labels_c.shape)} n={n_candidates} m={num_crop}")
-
-        selected = selector(
-            n_candidates,
-            teacher,
-            patches,
-            labels_c,
-            input_size,
-            m=num_crop,
-            device=device,
+        # Official selector chooses best crop per image, then ranks, then takes top n = ipc*factor^2 patches
+        n_patches = per_class * (factor ** 2)
+        selected_patches = selector(
+            n_patches, teacher, images, labels, input_size,
+            m=num_crop, device=device, batch_size=selector_bs
         )
 
-        avail = selected.shape[0]
-        if debug:
-            print(f"[RDED-API] selector output class {c}: selected={avail} need_patches={per_class * (factor * factor)}")
-        need_patches = per_class * (factor * factor)
-        if avail < factor * factor:
-            if debug:
-                print(f"[RDED-API] class {c}: skipping (too few patches, avail={avail})")
-            continue
-        if avail < need_patches:
-            # repeat selected to satisfy target per_class
-            reps = (need_patches + avail - 1) // max(1, avail)
-            selected = selected.repeat((reps, 1, 1, 1))[:need_patches]
-            avail = selected.shape[0]
-        eff_per_class = per_class
-        selected = selected[: need_patches]
 
-        if debug:
-            print(f"[RDED-API] class {c}: real_imgs={real_c.shape[0]} patches={Nc} selected={avail} eff_pc={eff_per_class}")
+        # Stitch into per_class images
+        mixed = mix_images(selected_patches, input_size, factor, per_class)  # [per_class,3,input_size,input_size]
 
-        mixed = mix_images(selected, input_size, factor, eff_per_class)  # [eff_per_class, 3, input_size, input_size]
+        # Official saves denormalized pixels; return pixel-space tensors too
+        mixed = denormalize(mixed).clamp(0.0, 1.0)
 
-        # mix_images allocates on CPU by default; ensure we stay on the same device for normalization math.
-        mixed = mixed.to(device)
-
-        mixed = mixed * std_t + mean_t  # return to raw space so downstream transforms can normalize once
-
-        syn_x_list.append(mixed.cpu())
-        syn_y_list.append(torch.full((eff_per_class,), int(c), dtype=torch.long))
+        syn_x_list.append(mixed.detach().cpu())
+        syn_y_list.append(torch.full((per_class,), c_int, dtype=torch.long))
 
     if syn_x_list:
         x_s = torch.cat(syn_x_list, dim=0)
@@ -377,8 +381,13 @@ def distill_dataset(
         x_s = x.detach().cpu().clone()
         y_s = y.detach().cpu().clone()
 
-    if debug:
-        uniq, counts = torch.unique(y_s, return_counts=True)
-        print(f"[RDED-API] distill done: x_s={tuple(x_s.shape)} counts={[(int(u), int(c)) for u,c in zip(uniq, counts)]}")
+    print("[api][return] x_s:", tuple(x_s.shape), x_s.dtype, float(x_s.min()), float(x_s.max()))
+    if isinstance(y_s, torch.Tensor):
+        print("[api][return] y_s:", tuple(y_s.shape), y_s.dtype,
+            ("min/max", int(y_s.min()), int(y_s.max())) if y_s.dtype in (torch.int64, torch.int32, torch.int16) else
+            ("row_sum_mean", float(y_s.sum(dim=-1).mean()) if y_s.dim() > 1 else None))
+    else:
+        print("[api][return] y_s is not tensor:", type(y_s))
+
 
     return x_s, y_s

@@ -29,8 +29,9 @@ if PROJECT_ROOT not in sys.path:
 
 from cl_utils.rded_adapter import RDEDDistiller
 
-CIFAR_MEAN = (0.5071, 0.4867, 0.4408)
-CIFAR_STD = (0.2675, 0.2565, 0.2761)
+# CIFAR-100 stats used by both teacher and student to avoid normalization mismatch.
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD  = (0.229, 0.224, 0.225)
 
 
 def resolve_rded_root(user_root: str, main_py_rel: str) -> Path:
@@ -79,7 +80,7 @@ def make_train_transform(train_aug: int, tensor_input: bool = False):
         ]
     if not tensor_input:
         ops.append(transforms.ToTensor())
-    ops.append(transforms.Normalize(CIFAR_MEAN, CIFAR_STD))
+    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return transforms.Compose(ops)
 
 
@@ -87,7 +88,7 @@ def make_test_transform(tensor_input: bool = False):
     ops = []
     if not tensor_input:
         ops.append(transforms.ToTensor())
-    ops.append(transforms.Normalize(CIFAR_MEAN, CIFAR_STD))
+    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return transforms.Compose(ops)
 
 
@@ -127,6 +128,17 @@ def print_stats(name: str, x: torch.Tensor, y: torch.Tensor) -> None:
     uniq, cnt = torch.unique(y_cpu, return_counts=True)
     counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
     print(f"[{name}] y: shape={tuple(y_cpu.shape)} dtype={y_cpu.dtype} per-class={counts}")
+
+
+def summarize_batch(tag: str, xb: torch.Tensor) -> None:
+    xb_cpu = xb.detach().cpu()
+    ch_mean = xb_cpu.mean(dim=(0, 2, 3))
+    ch_std = xb_cpu.std(dim=(0, 2, 3))
+    print(
+        f"[{tag}] shape={tuple(xb_cpu.shape)} dtype={xb_cpu.dtype} "
+        f"min={float(xb_cpu.min()):.4f} max={float(xb_cpu.max()):.4f} mean={float(xb_cpu.mean()):.4f} "
+        f"ch_mean={ch_mean.tolist()} ch_std={ch_std.tolist()}"
+    )
 
 
 def build_model(arch: str, device: torch.device) -> nn.Module:
@@ -171,11 +183,15 @@ def build_teacher(arch: str, device: torch.device, num_classes: int = 100) -> nn
     return m.to(device)
 
 
-def load_teacher(ckpt_path: str, arch: str, device: torch.device, num_classes: int = 100) -> nn.Module:
+def load_teacher(ckpt_path: str, arch: Optional[str], device: torch.device, num_classes: int = 100) -> nn.Module:
     ckpt = torch.load(ckpt_path, map_location=device)
-    arch_ckpt = ckpt.get("arch", arch)
+    arch_final = ckpt.get("arch", arch)
+    if arch_final is None:
+        arch_final = "resnet34"  # sensible default if not provided
     num_classes_ckpt = int(ckpt.get("num_classes", num_classes))
-    teacher = build_teacher(arch_ckpt, device=device, num_classes=num_classes_ckpt)
+    if arch_final not in ("resnet18", "resnet34"):
+        raise ValueError(f"Unsupported teacher arch '{arch_final}'; expected resnet18/resnet34 or include arch in ckpt.")
+    teacher = build_teacher(arch_final, device=device, num_classes=num_classes_ckpt)
     state = ckpt["model_state"] if "model_state" in ckpt else ckpt
     teacher.load_state_dict(state)
     teacher.eval()
@@ -202,10 +218,12 @@ class TensorLabelDataset(Dataset):
 
 
 def denorm_for_save(x: torch.Tensor) -> torch.Tensor:
-    mean = torch.tensor(CIFAR_MEAN, device=x.device).view(1, 3, 1, 1)
-    std = torch.tensor(CIFAR_STD, device=x.device).view(1, 3, 1, 1)
+    mean = torch.tensor(IMAGENET_MEAN, device=x.device).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=x.device).view(1, 3, 1, 1)
+
     x_disp = x
-    if x_disp.max() > 1.2 or x_disp.min() < -0.2 or (x_disp.max() > 1.0 or x_disp.min() < 0.0):
+
+    if x_disp.max() > 1.2 or x_disp.min() < -0.2:
         x_disp = x_disp * std + mean
     return x_disp.clamp(0.0, 1.0)
 
@@ -233,18 +251,20 @@ def train_model(
     lr: float,
     momentum: float,
     weight_decay: float,
+    train_loader: Optional[DataLoader] = None,
     teacher: Optional[nn.Module] = None,
     kd_alpha: float = 0.0,
     kd_temp: float = 1.0,
 ) -> Tuple[float, float]:
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=2,
-        pin_memory=(device.type == "cuda"),
-        drop_last=False,
-    )
+    if train_loader is None:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=2,
+            pin_memory=(device.type == "cuda"),
+            drop_last=False,
+        )
     opt = optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=True)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     criterion = nn.CrossEntropyLoss()
@@ -328,12 +348,18 @@ def main():
     ap.add_argument("--use_soft_labels", type=int, default=0, choices=[0, 1])
     ap.add_argument("--kd_temp", type=float, default=4.0)
     ap.add_argument("--kd_alpha", type=float, default=0.5)
-    ap.add_argument("--kd_teacher_arch", type=str, default="resnet34", choices=["resnet18", "resnet34"])
+    ap.add_argument("--kd_teacher_arch", type=str, default=None)
     ap.add_argument("--eval_teacher", type=int, default=0, choices=[0, 1])
+    ap.add_argument("--select_strategy", type=str, default="mixed",
+                    choices=["current", "proto_closest", "kcenter", "mixed"])
+    ap.add_argument("--purity_filter", type=int, default=1, choices=[0, 1])
 
     ap.add_argument("--run_random_baseline", type=int, default=0)
 
     args = ap.parse_args()
+    import sys
+    sys.argv = [sys.argv[0]]
+
 
     device_str = args.device
     if device_str is None:
@@ -343,6 +369,7 @@ def main():
 
     print(f"Using device: {device}")
 
+    teacher_model: Optional[nn.Module] = None
     train_raw = torchvision.datasets.CIFAR100(
         root=args.data_root,
         train=True,
@@ -355,6 +382,13 @@ def main():
         download=True,
         transform=make_test_transform(tensor_input=False),
     )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=256,
+        shuffle=False,
+        num_workers=2,
+        pin_memory=(device.type == "cuda"),
+    )
 
     gather_device = torch.device("cpu")
     x_train, y_train = gather_dataset(
@@ -366,6 +400,33 @@ def main():
     print_stats("gathered_train", x_train, y_train)
 
     per_class = int(args.rded_per_class) if args.rded_per_class is not None else int(args.ipc)
+
+    train_tf = make_train_transform(args.train_aug, tensor_input=True)
+
+    teacher_model: Optional[nn.Module] = None
+    if args.teacher_ckpt:
+        teacher_model = load_teacher(args.teacher_ckpt, arch=args.kd_teacher_arch, device=device, num_classes=100)
+        if args.eval_teacher:
+            teacher_acc = evaluate(teacher_model, test_loader, device)
+            print(f"[teacher] Test acc: {teacher_acc:.2f}% (arch={args.kd_teacher_arch})")
+
+        # Debug A: teacher on initial real samples with exact train_tf
+        g = torch.Generator(device=x_train.device).manual_seed(args.seed + 7)
+        idxs = []
+        for c in torch.unique(y_train):
+            cand = (y_train == c).nonzero(as_tuple=True)[0]
+            if cand.numel() == 0:
+                continue
+            take = cand[torch.randperm(cand.numel(), generator=g)[:per_class]]
+            idxs.append(take)
+        if idxs:
+            idxs = torch.cat(idxs, dim=0)
+            x_pre = x_train[idxs]
+            y_pre = y_train[idxs]
+            pre_ds = TensorLabelDataset(x_pre, y_pre, transform=train_tf)
+            pre_loader = DataLoader(pre_ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"))
+            pre_acc = evaluate(teacher_model, pre_loader, device)
+            print(f"[teacher][pre-distill] Acc on selected real samples (train_tf): {pre_acc:.2f}%")
     cfg = dict(
         iters=int(args.rded_iters),
         lr=float(args.rded_lr),
@@ -376,8 +437,10 @@ def main():
         factor=int(args.factor),
         num_crop=int(args.num_crop),
         mipc=int(args.mipc),
-        full=False,  # force in-memory path for CIFAR
+        full=True,  # force in-memory path for CIFAR
         debug=bool(args.debug),
+        select_strategy=str(args.select_strategy),
+        purity_filter=bool(args.purity_filter),
     )
     if args.teacher_ckpt:
         cfg["teacher_ckpt"] = args.teacher_ckpt
@@ -403,6 +466,7 @@ def main():
     synth_ds = distiller.distill(distill_input, per_class=per_class, device=device)
     x_s = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
     y_s = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
+
     print_stats("distilled", x_s, y_s)
     print(f"[distilled] labels are hard int64, shape={tuple(y_s.shape)}")
     if float(x_s.min()) < -1e-3 or float(x_s.max()) > 1.0 + 1e-3:
@@ -415,34 +479,65 @@ def main():
     torch.save(x_s.cpu(), out_dir / "x_distilled.pt")
     torch.save(y_s.cpu(), out_dir / "y_distilled.pt")
     grid = denorm_for_save(x_s.detach().cpu())
+    save_image(x_s[:64], out_dir / "grid_raw.png", nrow=8)
+    save_image(denorm_for_save(x_s[:64]), out_dir / "grid_denorm_for_save.png", nrow=8)
+
     save_image(grid[:64], out_dir / "distilled_grid.png", nrow=8)
     print(f"Saved distilled tensors and grid to {out_dir}")
 
-    train_tf = make_train_transform(args.train_aug, tensor_input=True)
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=256,
+    distilled_train_ds = TensorLabelDataset(x_s, y_s, transform=train_tf)
+    distilled_train_loader = DataLoader(
+        distilled_train_ds,
+        batch_size=int(args.batch_size),
+        shuffle=True,
+        num_workers=2,
+        pin_memory=(device.type == "cuda"),
+        drop_last=False,
+    )
+    sanity_loader = DataLoader(
+        distilled_train_ds,
+        batch_size=min(int(args.batch_size), len(distilled_train_ds)),
         shuffle=False,
         num_workers=2,
         pin_memory=(device.type == "cuda"),
     )
-    distilled_train_ds = TensorLabelDataset(x_s, y_s, transform=train_tf)
+
+    # Sanity check: values before/after transforms to catch normalization bugs.
+    raw_preview = x_s[: min(len(x_s), int(args.batch_size))]
+    summarize_batch("sanity/raw_before_transform", raw_preview)
+    try:
+        batch_after, _ = next(iter(sanity_loader))
+        summarize_batch("sanity/after_train_transform", batch_after)
+    except StopIteration:
+        print("[sanity] distilled dataset empty?")
 
     epochs = int(args.epochs) if args.epochs is not None else (100 if args.arch == "resnet18" else 200)
 
-    teacher_model = None
-    use_soft = bool(args.use_soft_labels)
-    if use_soft:
-        if not args.teacher_ckpt:
-            print("[warn] --use_soft_labels set but no --teacher_ckpt provided; disabling KD.")
-            use_soft = False
-        else:
-            teacher_model = load_teacher(args.teacher_ckpt, arch=args.kd_teacher_arch, device=device, num_classes=100)
-            if args.eval_teacher:
-                teacher_acc = evaluate(teacher_model, test_loader, device)
-                print(f"[teacher] Test acc: {teacher_acc:.2f}% (arch={args.kd_teacher_arch})")
+    use_soft = bool(args.use_soft_labels) and teacher_model is not None
+    if bool(args.use_soft_labels) and teacher_model is None:
+        print("[warn] --use_soft_labels set but no --teacher_ckpt provided or failed to load; disabling KD.")
+
+    if teacher_model is not None:
+        teacher_train_eval_loader = DataLoader(
+            distilled_train_ds,
+            batch_size=256,
+            shuffle=False,
+            num_workers=2,
+            pin_memory=(device.type == "cuda"),
+        )
+        t_acc_train_tf = evaluate(teacher_model, teacher_train_eval_loader, device)
+        print(f"[teacher] Acc on distilled train_loader (train_tf): {t_acc_train_tf:.2f}%")
+        distilled_eval_ds = TensorLabelDataset(
+            x_s, y_s, transform=make_test_transform(tensor_input=True)  # normalize for teacher
+        )
+        distilled_eval_loader = DataLoader(distilled_eval_ds, batch_size=256, shuffle=False, num_workers=2)
+        t_acc_distilled = evaluate(teacher_model, distilled_eval_loader, device)
+        print(f"[teacher] Acc on distilled set: {t_acc_distilled:.2f}%")
 
     model = build_model(args.arch, device)
+    if hasattr(model, "fc") and hasattr(model.fc, "weight"):
+        print("[student] init fc weight mean/std:",
+              float(model.fc.weight.mean()), float(model.fc.weight.std()))
     test_acc, train_acc = train_model(
         model,
         distilled_train_ds,
@@ -453,6 +548,7 @@ def main():
         lr=float(args.lr),
         momentum=float(args.momentum),
         weight_decay=float(args.weight_decay),
+        train_loader=distilled_train_loader,
         teacher=teacher_model,
         kd_alpha=float(args.kd_alpha) if use_soft else 0.0,
         kd_temp=float(args.kd_temp),
@@ -463,6 +559,14 @@ def main():
         xr, yr = sample_random_baseline(x_train, y_train, ipc=per_class, seed=args.seed + 123)
         print_stats("random_baseline", xr, yr)
         rand_ds = TensorLabelDataset(xr, yr, transform=train_tf)
+        rand_loader = DataLoader(
+            rand_ds,
+            batch_size=int(args.batch_size),
+            shuffle=True,
+            num_workers=2,
+            pin_memory=(device.type == "cuda"),
+            drop_last=False,
+        )
         model_rand = build_model(args.arch, device)
         rand_test_acc, rand_train_acc = train_model(
             model_rand,
@@ -474,11 +578,16 @@ def main():
             lr=float(args.lr),
             momentum=float(args.momentum),
             weight_decay=float(args.weight_decay),
+            train_loader=rand_loader,
             teacher=teacher_model if use_soft else None,
             kd_alpha=float(args.kd_alpha) if use_soft else 0.0,
             kd_temp=float(args.kd_temp),
         )
         print(f"[Random] Test acc: {rand_test_acc:.2f}% | Train acc: {rand_train_acc:.2f}%")
+        if teacher_model is not None:
+            rand_eval_loader = DataLoader(rand_ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"))
+            t_acc_rand = evaluate(teacher_model, rand_eval_loader, device)
+            print(f"[teacher] Acc on random baseline (train_tf): {t_acc_rand:.2f}%")
         print(f"Comparison: RDED={test_acc:.2f}% vs Random={rand_test_acc:.2f}%")
 
 

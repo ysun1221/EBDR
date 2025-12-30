@@ -29,7 +29,6 @@ class RDEDDistiller:
                         sys.path.insert(0, ep)
         self.backend = backend or self._resolve_backend()
 
-    @torch.no_grad()
     # distill dataset into small class balanced tensordataset
     # dataset: any pytorch dataset, dataset[i] -> (image_tensor, label)
     # per_class: target # of synthetic images per class
@@ -46,7 +45,26 @@ class RDEDDistiller:
             x_s, y_s = self._identity_distill(x, y, per_class, device)
 
         elif self.backend is not None:
-            x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+            if bool(self.cfg.get("debug", False)):
+                try:
+                    x_min = float(x.min())
+                    x_max = float(x.max())
+                    x_mean = float(x.mean())
+                except Exception:
+                    x_min = x_max = x_mean = None
+                print(f"[RDED-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
+            with torch.enable_grad():
+                x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+            if bool(self.cfg.get("debug", False)):
+                try:
+                    xs_min = float(x_s.min())
+                    xs_max = float(x_s.max())
+                    xs_mean = float(x_s.mean())
+                except Exception:
+                    xs_min = xs_max = xs_mean = None
+                uniq, cnt = torch.unique(y_s.detach().cpu(), return_counts=True)
+                counts = {int(u): int(c) for u, c in zip(uniq, cnt)}
+                print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
             print(f"[RDED-ADAPTER] per_class={per_class}, "
                   f"x.shape={getattr(x, 'shape', None)}, "
@@ -190,7 +208,7 @@ class RDEDDistiller:
                 "seed": int(self.cfg.get("seed", 1)),
                 "device": str(device),
             }
-            for opt_key in ("teacher_ckpt", "factor", "num_crop", "mipc", "full", "debug"):
+            for opt_key in ("teacher_ckpt", "factor", "num_crop", "mipc", "full", "debug", "select_strategy", "purity_filter"):
                 if opt_key in self.cfg:
                     cfg_min[opt_key] = self.cfg[opt_key]
 
@@ -286,7 +304,12 @@ class RDEDDistiller:
             fn = getattr(mod, name, None)
             if callable(fn):
                 if self.cfg.get("debug", False):
-                    print(f"[RDEDDistiller] USING backend {path}.{name}")
+                    try:
+                        import inspect
+                        file_path = inspect.getsourcefile(fn) or "unknown"
+                    except Exception:
+                        file_path = "unknown"
+                    print(f"[RDEDDistiller] USING backend {path}.{name} file={file_path}")
                 return self._wrap_backend(fn)
             else:
                 if self.cfg.get("debug", False):
@@ -298,14 +321,15 @@ class RDEDDistiller:
 
 
         
-    def _wrap_backend(self, fn:Callable) -> Callable:
+    def _wrap_backend(self, fn: Callable) -> Callable:
         def call(x, y, per_class, cfg, device):
+            print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
-            teacher_ckpt = cfg.get("teacher_ckpt", None)
-            if teacher_ckpt is not None:
-                extra["teacher_ckpt"] = teacher_ckpt
-            extra["debug"] = cfg.get("debug", False)
-            extra["full"] = cfg.get("full", True)
+            for k in ("teacher_ckpt", "debug", "full", "factor", "num_crop", "mipc", "select_strategy"):
+                if k in cfg:
+                    extra[k] = cfg[k]
+            if "purity_filter" in cfg:
+                extra["purity_filter"] = cfg["purity_filter"]
             return fn(
                 x, y,
                 per_class=per_class,
@@ -317,5 +341,5 @@ class RDEDDistiller:
                 **extra,
             )
         return call
-        
+    
         
