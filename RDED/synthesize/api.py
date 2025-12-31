@@ -30,8 +30,12 @@ def distill_dataset(
     seed: int = 1,
     device: str = "cuda",
     teacher_ckpt: Optional[str] = None,
+    use_soft_labels: bool = False,
+    kd_temp: float = 4.0,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    print(f"[api] use_soft_labels(arg)={use_soft_labels} kwargs_has_use_soft_labels={'use_soft_labels' in kwargs} kd_temp={kd_temp}")
+
     print("[api] ENTER distill_dataset grad_enabled:", torch.is_grad_enabled())
     """
     Original-style RDED synthesis, but working directly on tensors.
@@ -61,6 +65,14 @@ def distill_dataset(
     use_full = bool(kwargs.get("full", True))
     print(f"[api] use_full={use_full} device={device} teacher_ckpt={teacher_ckpt} debug={debug}")
 
+    import os
+    if teacher_ckpt is not None:
+        print("[api] teacher_ckpt(raw) =", teacher_ckpt)
+        print("[api] teacher_ckpt(abs) =", os.path.abspath(teacher_ckpt))
+        print("[api] teacher_ckpt(real) =", os.path.realpath(teacher_ckpt))
+        print("[api] teacher_ckpt(exists) =", os.path.exists(teacher_ckpt))
+
+
     select_strategy = str(kwargs.get("select_strategy", "mixed")).lower()
     selector_bs = int(kwargs.get("selector_bs", 256))
     purity_filter = bool(kwargs.get("purity_filter", True))
@@ -78,9 +90,17 @@ def distill_dataset(
     if teacher_ckpt is not None:
         ckpt = torch.load(teacher_ckpt, map_location=device)
 
+        sd = ckpt["model_state"] if isinstance(ckpt, dict) and "model_state" in ckpt else ckpt
+
+        if "fc.weight" in sd:
+            n_cls_ckpt = sd["fc.weight"].shape[0]
+        elif "classifier.weight" in sd:
+            n_cls_ckpt = sd["classifier.weight"].shape[0]
+        else:
+            n_cls_ckpt = int(ckpt.get("num_classes", num_classes))
+
         arch = ckpt.get("arch", "resnet18")
         dataset_name = ckpt.get("dataset", dataset_name)
-        n_cls_ckpt = int(ckpt.get("num_classes", num_classes))
         print(f"[api] Loaded teacher_ckpt arch={arch} dataset={dataset_name} num_classes={n_cls_ckpt} path={teacher_ckpt}")
 
         import torchvision.models as models
@@ -95,6 +115,7 @@ def distill_dataset(
                 bias=False,
             )
             teacher.maxpool = nn.Identity()
+            teacher.fc = nn.Linear(teacher.fc.in_features, n_cls_ckpt)
         elif arch == "resnet34":
             teacher = models.resnet34(weights=None)
             teacher.conv1 = nn.Conv2d(
@@ -105,12 +126,16 @@ def distill_dataset(
                 bias=False,
             )
             teacher.maxpool = nn.Identity()
+            teacher.fc = nn.Linear(teacher.fc.in_features, n_cls_ckpt)
         else:
             raise ValueError(f"Unsupported arch in teacher_ckpt: {arch}")
 
-        teacher.fc = nn.Linear(teacher.fc.in_features, n_cls_ckpt)
+        teacher = teacher.to(device)
+        missing, unexpected = teacher.load_state_dict(sd, strict=True)
+        if debug:
+            print(f"[api] teacher.load_state_dict strict=True missing={missing} unexpected={unexpected}")
+        teacher.eval()
 
-        teacher.load_state_dict(ckpt["model_state"])
 
     else:
         try:
@@ -142,6 +167,67 @@ def distill_dataset(
         factor = int(kwargs.get("factor", 2))
     n_candidates = per_class * (factor ** 2)
     num_crop_eff = num_crop if factor > 1 else 1  # avoid aggressive random resized crops when factor==1
+
+    use_soft_labels = bool(use_soft_labels or kwargs.get("soft_labels", False))
+    kd_temp = float(kd_temp)
+
+    def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Build region-level soft labels: flatten m crops per synthetic image.
+        Returns x_flat [B*m,3,s,s] and y_flat [B*m,K] float.
+        """
+        if not use_soft_labels or x_syn.numel() == 0:
+            return x_syn, y_syn
+        cropper_soft = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)
+        xs_dev = x_syn.detach().to(device)
+        if xs_dev.dtype == torch.uint8:
+            xs_dev = xs_dev.float().div(255.0)
+        xs_dev = xs_dev.clamp(0.0, 1.0)
+
+        crop_list = []
+        for img in xs_dev:
+            pcs = cropper_soft(img)  # [m,3,s,s] raw pixels
+            crop_list.append(pcs)
+        patches = torch.stack(crop_list, dim=0)  # [B,m,3,s,s]
+        B, m, C, H, W = patches.shape
+        flat_raw = patches.view(B * m, C, H, W)
+
+        flat_norm = normalize(flat_raw)
+        with torch.no_grad():
+            logits = batched_forward(teacher, flat_norm, batch_size=selector_bs, device=device)
+            probs = torch.softmax(logits / kd_temp, dim=1).view(B, m, -1)
+            probs = probs.view(B * m, -1).detach().cpu()
+        return flat_raw.detach().cpu(), probs
+
+        
+    @torch.no_grad()
+    def reconstruct_labels_multicrop(x_s_cpu: torch.Tensor) -> torch.Tensor:
+        xs = x_s_cpu.to(device)
+        if xs.dtype == torch.uint8:
+            xs = xs.float().div(255.0)
+        xs = xs.clamp(0.0, 1.0)
+
+        # IMPORTANT: if factor==1, do NOT random-crop for label reconstruction.
+        # Use the full image so labels match how you train/eval.
+        if factor <= 1:
+            x_in = normalize(xs)
+            logits = batched_forward(teacher, x_in, batch_size=selector_bs, device=device)
+            probs = torch.softmax(logits / kd_temp, dim=1)
+            return probs.detach().cpu().float()
+
+        # otherwise, do the normal multicrop path
+        cropper = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)
+        crops = []
+        for img in xs:
+            crops.append(cropper(img))          # [m,3,H,W]
+        crops = torch.cat(crops, dim=0)         # [B*m,3,H,W]
+        crops = normalize(crops)
+
+        logits = batched_forward(teacher, crops, batch_size=selector_bs, device=device)
+        probs = torch.softmax(logits / kd_temp, dim=1)  # [B*m,K]
+        B = xs.shape[0]
+        probs = probs.view(B, num_crop, -1).mean(dim=1) # [B,K]
+        return probs.detach().cpu().float()
 
     def _distill_full(x_raw: torch.Tensor, y_raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if device.type != "cuda":
@@ -276,12 +362,30 @@ def distill_dataset(
             return x_s, y_s
 
     if use_full:
+
         print("[api] TRY _distill_full() ...")
         try:
             x_s, y_s = _distill_full(x.detach().cpu(), y_cpu)
+            if use_soft_labels:
+                y_s = reconstruct_labels_multicrop(x_s)
+                print("[api][return] y_s: SOFT", y_s.shape, y_s.dtype,
+                    "row_sum[:3]=", y_s[:3].sum(1).tolist())
+
+            if kwargs.get("debug", False):
+                print("[api][return] x_s:", tuple(x_s.shape), x_s.dtype, float(x_s.min()), float(x_s.max()))
+                if isinstance(y_s, torch.Tensor) and y_s.dim() == 2:
+                    print("[api][return] y_s: SOFT shape=", tuple(y_s.shape), "dtype=", y_s.dtype,
+                          "row_sum_first3=", y_s[:3].sum(dim=1).tolist())
+                else:
+                    print("[api][return] y_s: HARD shape=", tuple(y_s.shape), "dtype=", getattr(y_s, "dtype", None),
+                          "min/max", (int(y_s.min()), int(y_s.max())) if isinstance(y_s, torch.Tensor) and y_s.numel() > 0 else None)
+
             if debug:
-                uniq, counts = torch.unique(y_s, return_counts=True)
-                print(f"[RDED-API] distill done (full): x_s={tuple(x_s.shape)} counts={[(int(u), int(c)) for u,c in zip(uniq, counts)]}")
+                if isinstance(y_s, torch.Tensor) and y_s.dim() == 1 and y_s.dtype in (torch.int64, torch.int32, torch.int16):
+                    uniq, counts = torch.unique(y_s, return_counts=True)
+                    print(f"[RDED-API] distill done (full): x_s={tuple(x_s.shape)} counts={[(int(u), int(c)) for u,c in zip(uniq, counts)]}")
+                else:
+                    print(f"[RDED-API] distill done (full): x_s={tuple(x_s.shape)} soft_labels={getattr(y_s, 'shape', None)}")
             return x_s, y_s
         except Exception as e:
             if debug:
@@ -381,11 +485,17 @@ def distill_dataset(
         x_s = x.detach().cpu().clone()
         y_s = y.detach().cpu().clone()
 
+    if use_soft_labels:
+        x_s, y_s = _label_reconstruct_regions(x_s, y_s)
+
     print("[api][return] x_s:", tuple(x_s.shape), x_s.dtype, float(x_s.min()), float(x_s.max()))
     if isinstance(y_s, torch.Tensor):
-        print("[api][return] y_s:", tuple(y_s.shape), y_s.dtype,
-            ("min/max", int(y_s.min()), int(y_s.max())) if y_s.dtype in (torch.int64, torch.int32, torch.int16) else
-            ("row_sum_mean", float(y_s.sum(dim=-1).mean()) if y_s.dim() > 1 else None))
+        if y_s.dim() == 2:
+            print("[api][return] y_s: SOFT shape=", tuple(y_s.shape), "dtype=", y_s.dtype,
+                  "row_sum_first3=", y_s[:3].sum(dim=1).tolist())
+        else:
+            print("[api][return] y_s: HARD shape=", tuple(y_s.shape), "dtype=", y_s.dtype,
+                  "min/max", (int(y_s.min()), int(y_s.max())) if y_s.numel() > 0 else None)
     else:
         print("[api][return] y_s is not tensor:", type(y_s))
 

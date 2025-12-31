@@ -61,7 +61,7 @@ def main():
         sys.argv = old_argv
 
     extra_kwargs = {}
-    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "full", "num_crop", "factor", "mipc", "debug"):
+    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "full", "num_crop", "factor", "mipc", "debug", "use_soft_labels", "soft_labels", "kd_temp", "selector_bs"):
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
@@ -86,4 +86,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

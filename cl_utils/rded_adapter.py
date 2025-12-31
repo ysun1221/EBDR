@@ -62,8 +62,11 @@ class RDEDDistiller:
                     xs_mean = float(x_s.mean())
                 except Exception:
                     xs_min = xs_max = xs_mean = None
-                uniq, cnt = torch.unique(y_s.detach().cpu(), return_counts=True)
-                counts = {int(u): int(c) for u, c in zip(uniq, cnt)}
+                if torch.is_tensor(y_s) and y_s.dim() == 1 and y_s.dtype in (torch.int64, torch.int32, torch.int16):
+                    uniq, cnt = torch.unique(y_s.detach().cpu(), return_counts=True)
+                    counts = {int(u): int(c) for u, c in zip(uniq, cnt)}
+                else:
+                    counts = "soft" if torch.is_tensor(y_s) and y_s.dim() == 2 else "unknown"
                 print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
             print(f"[RDED-ADAPTER] per_class={per_class}, "
@@ -73,14 +76,17 @@ class RDEDDistiller:
             x_s, y_s = self._run_via_subprocess(x, y, per_class, device)
 
         if bool(self.cfg.get("debug", False)):
-            print(
-                "[RDED-ADAPTER] out: x_s.shape={}, per-class counts={}".format(
-                    getattr(x_s, "shape", None),
-                    [(int(c), int((y_s == c).sum())) for c in torch.unique(y_s)]
-                )
-            )
+            if torch.is_tensor(y_s) and y_s.dim() == 1 and y_s.dtype in (torch.int64, torch.int32, torch.int16):
+                counts = [(int(c), int((y_s == c).sum())) for c in torch.unique(y_s)]
+            else:
+                counts = "soft" if torch.is_tensor(y_s) and y_s.dim() == 2 else "unknown"
+            print("[RDED-ADAPTER] out: x_s.shape={}, per-class counts={}".format(getattr(x_s, "shape", None), counts))
 
-        return TensorDataset(x_s.detach().cpu().contiguous(), y_s.detach().cpu().contiguous())
+        x_out = x_s.detach().cpu().contiguous()
+        y_out = y_s.detach().cpu().contiguous()
+        if torch.is_tensor(y_out) and y_out.dim() == 2 and not y_out.dtype.is_floating_point:
+            y_out = y_out.float()
+        return TensorDataset(x_out, y_out)
     
     # load entire dataset into memory efficiently
     def _gather(self, dataset, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -208,9 +214,23 @@ class RDEDDistiller:
                 "seed": int(self.cfg.get("seed", 1)),
                 "device": str(device),
             }
-            for opt_key in ("teacher_ckpt", "factor", "num_crop", "mipc", "full", "debug", "select_strategy", "purity_filter"):
+            
+            for opt_key in (
+                "teacher_ckpt",
+                "factor",
+                "num_crop",
+                "mipc",
+                "full",
+                "debug",
+                "select_strategy",
+                "purity_filter",
+                "use_soft_labels",
+                "kd_temp",
+                "selector_bs",
+            ):
                 if opt_key in self.cfg:
                     cfg_min[opt_key] = self.cfg[opt_key]
+
 
             cfg_json = (td / "cfg.json")
             cfg_json.write_text(json.dumps(cfg_min))
@@ -325,7 +345,19 @@ class RDEDDistiller:
         def call(x, y, per_class, cfg, device):
             print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
-            for k in ("teacher_ckpt", "debug", "full", "factor", "num_crop", "mipc", "select_strategy"):
+            for k in (
+                "teacher_ckpt",
+                "debug",
+                "full",
+                "factor",
+                "num_crop",
+                "mipc",
+                "select_strategy",
+                "purity_filter",
+                "use_soft_labels",
+                "kd_temp",
+                "selector_bs",
+            ):
                 if k in cfg:
                     extra[k] = cfg[k]
             if "purity_filter" in cfg:

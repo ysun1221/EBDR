@@ -125,8 +125,14 @@ def print_stats(name: str, x: torch.Tensor, y: torch.Tensor) -> None:
     x_cpu = x.detach().cpu()
     y_cpu = y.detach().cpu()
     print(f"[{name}] x: shape={tuple(x_cpu.shape)} dtype={x_cpu.dtype} min={float(x_cpu.min()):.4f} max={float(x_cpu.max()):.4f} mean={float(x_cpu.mean()):.4f}")
-    uniq, cnt = torch.unique(y_cpu, return_counts=True)
-    counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
+    if y_cpu.dtype.is_floating_point and y_cpu.dim() == 2:
+        print(f"[{name}] y: shape={tuple(y_cpu.shape)} dtype={y_cpu.dtype} row_sum[:5]={y_cpu[:5].sum(1).tolist()}")
+        return
+    if y_cpu.dim() == 1:
+        uniq, cnt = torch.unique(y_cpu, return_counts=True)
+        counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
+    else:
+        counts = f"soft row_sum_mean={float(y_cpu.sum(dim=1).mean()):.4f}"
     print(f"[{name}] y: shape={tuple(y_cpu.shape)} dtype={y_cpu.dtype} per-class={counts}")
 
 
@@ -214,6 +220,8 @@ class TensorLabelDataset(Dataset):
         yi = self.y[idx]
         if self.transform is not None:
             xi = self.transform(xi)
+        if torch.is_tensor(yi) and yi.dtype.is_floating_point:
+            yi = yi.float()
         return xi, yi
 
 
@@ -235,6 +243,8 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> floa
     for xb, yb in loader:
         xb = xb.to(device, non_blocking=True)
         yb = yb.to(device, non_blocking=True)
+        if yb.dim() == 2:
+            yb = yb.argmax(dim=1)
         pred = model(xb).argmax(dim=1)
         correct += int((pred == yb).sum())
         total += int(yb.numel())
@@ -268,6 +278,7 @@ def train_model(
     opt = optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, nesterov=True)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     criterion = nn.CrossEntropyLoss()
+    printed_mode = False
 
     for _ in range(epochs):
         model.train()
@@ -276,8 +287,19 @@ def train_model(
             yb = yb.to(device, non_blocking=True)
             opt.zero_grad(set_to_none=True)
             logits = model(xb)
-            loss = criterion(logits, yb)
-            if teacher is not None and kd_alpha > 0:
+            soft_targets = torch.is_floating_point(yb) and yb.dim() == 2
+            if soft_targets:
+                log_p = F.log_softmax(logits / kd_temp, dim=1)
+                loss = F.kl_div(log_p, yb, reduction="batchmean") * (kd_temp * kd_temp)
+                if not printed_mode:
+                    print("[train] USING SOFT labels:", yb.shape, yb.dtype)
+            else:
+                loss = criterion(logits, yb.long())
+                if not printed_mode:
+                    print("[train] USING HARD labels:", yb.shape, yb.dtype)
+            printed_mode = True
+
+            if teacher is not None and kd_alpha > 0 and (not soft_targets):
                 with torch.no_grad():
                     t_logits = teacher(xb)
                 kd_loss = F.kl_div(
@@ -376,6 +398,10 @@ def main():
         download=True,
         transform=transforms.ToTensor(),
     )
+    img0, y0 = train_raw[0]
+    print("DEBUG VERSION")
+    print(type(img0), img0.min().item(), img0.max().item())
+
     test_ds = torchvision.datasets.CIFAR100(
         root=args.data_root,
         train=False,
@@ -430,6 +456,7 @@ def main():
     cfg = dict(
         iters=int(args.rded_iters),
         lr=float(args.rded_lr),
+        lr_temp=1.0,
         augment=bool(args.rded_augment),
         seed=int(args.rded_seed) if args.rded_seed is not None else int(args.seed),
         gather_bs=int(args.rded_gather_bs),
@@ -441,6 +468,9 @@ def main():
         debug=bool(args.debug),
         select_strategy=str(args.select_strategy),
         purity_filter=bool(args.purity_filter),
+        use_soft_labels=bool(args.use_soft_labels),
+        kd_temp=float(args.kd_temp),
+        selector_bs=int(args.rded_gather_bs),
     )
     if args.teacher_ckpt:
         cfg["teacher_ckpt"] = args.teacher_ckpt
@@ -465,10 +495,17 @@ def main():
     print(f"Distilling ipc={per_class} ...")
     synth_ds = distiller.distill(distill_input, per_class=per_class, device=device)
     x_s = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
-    y_s = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
+    items_y = [synth_ds[i][1] for i in range(len(synth_ds))]
+    if torch.is_tensor(items_y[0]) and items_y[0].dtype.is_floating_point and items_y[0].dim() == 1:
+        y_s = torch.stack([yy.detach().cpu().float() for yy in items_y], dim=0)  # [N,K]
+    else:
+        y_s = torch.tensor([int(yy) for yy in items_y], dtype=torch.long)        # [N]
 
     print_stats("distilled", x_s, y_s)
-    print(f"[distilled] labels are hard int64, shape={tuple(y_s.shape)}")
+    if torch.is_tensor(y_s) and y_s.dim() == 2:
+        print(f"[distilled] labels are SOFT float, shape={tuple(y_s.shape)} row_sum_first3={y_s[:3].sum(1).tolist()}")
+    else:
+        print(f"[distilled] labels are hard int64, shape={tuple(y_s.shape)}")
     if float(x_s.min()) < -1e-3 or float(x_s.max()) > 1.0 + 1e-3:
         print(f"[warn] distilled images outside [0,1]: min={float(x_s.min()):.4f} max={float(x_s.max()):.4f}")
     else:
@@ -513,9 +550,12 @@ def main():
 
     epochs = int(args.epochs) if args.epochs is not None else (100 if args.arch == "resnet18" else 200)
 
-    use_soft = bool(args.use_soft_labels) and teacher_model is not None
+    soft_labels_present = torch.is_tensor(y_s) and y_s.dim() == 2 and y_s.dtype.is_floating_point
+    use_kd_student = bool(args.use_soft_labels) and teacher_model is not None and (not soft_labels_present)
     if bool(args.use_soft_labels) and teacher_model is None:
         print("[warn] --use_soft_labels set but no --teacher_ckpt provided or failed to load; disabling KD.")
+    if soft_labels_present and use_kd_student:
+        print("[warn] Soft labels provided; skipping additional KD.")
 
     if teacher_model is not None:
         teacher_train_eval_loader = DataLoader(
@@ -549,8 +589,8 @@ def main():
         momentum=float(args.momentum),
         weight_decay=float(args.weight_decay),
         train_loader=distilled_train_loader,
-        teacher=teacher_model,
-        kd_alpha=float(args.kd_alpha) if use_soft else 0.0,
+        teacher=teacher_model if use_kd_student else None,
+        kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
         kd_temp=float(args.kd_temp),
     )
     print(f"[RDED] Test acc: {test_acc:.2f}% | Train acc: {train_acc:.2f}%")
@@ -579,8 +619,8 @@ def main():
             momentum=float(args.momentum),
             weight_decay=float(args.weight_decay),
             train_loader=rand_loader,
-            teacher=teacher_model if use_soft else None,
-            kd_alpha=float(args.kd_alpha) if use_soft else 0.0,
+            teacher=teacher_model if use_kd_student else None,
+            kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
             kd_temp=float(args.kd_temp),
         )
         print(f"[Random] Test acc: {rand_test_acc:.2f}% | Train acc: {rand_train_acc:.2f}%")
