@@ -83,6 +83,19 @@ def make_train_transform(train_aug: int, tensor_input: bool = False):
     ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return transforms.Compose(ops)
 
+def make_train_transform_soft(train_aug: int, tensor_input: bool = True):
+    ops = []
+    if train_aug:
+        ops += [
+            transforms.RandomCrop(32, padding=4),
+            transforms.RandomHorizontalFlip(),
+        ]
+    if not tensor_input:
+        ops.append(transforms.ToTensor())
+    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    return transforms.Compose(ops)
+
+
 
 def make_test_transform(tensor_input: bool = False):
     ops = []
@@ -162,12 +175,15 @@ def build_model(arch: str, device: torch.device) -> nn.Module:
             net_pooling="avgpooling",
             im_size=(32, 32),
         )
+    # in build_model()
     elif arch == "resnet18":
-        m = torchvision.models.resnet18(weights=None)
-        m.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        m.maxpool = nn.Identity()
-        m.fc = nn.Linear(m.fc.in_features, 100)
-        model = m
+        from torchvision.models import resnet18
+        model = resnet18(weights=None, num_classes=100)
+
+        # CIFAR fix (CRITICAL)
+        model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        model.maxpool = nn.Identity()
+
     else:
         raise ValueError("arch must be convnet or resnet18")
     return model.to(device)
@@ -382,7 +398,6 @@ def main():
     import sys
     sys.argv = [sys.argv[0]]
 
-
     device_str = args.device
     if device_str is None:
         device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -428,6 +443,8 @@ def main():
     per_class = int(args.rded_per_class) if args.rded_per_class is not None else int(args.ipc)
 
     train_tf = make_train_transform(args.train_aug, tensor_input=True)
+    train_tf_soft = make_train_transform_soft(args.train_aug, tensor_input=True)
+
 
     teacher_model: Optional[nn.Module] = None
     if args.teacher_ckpt:
@@ -522,7 +539,12 @@ def main():
     save_image(grid[:64], out_dir / "distilled_grid.png", nrow=8)
     print(f"Saved distilled tensors and grid to {out_dir}")
 
-    distilled_train_ds = TensorLabelDataset(x_s, y_s, transform=train_tf)
+    # Decide transform BEFORE building datasets/loaders
+    soft_labels_present = torch.is_tensor(y_s) and y_s.dim() == 2 and y_s.dtype.is_floating_point
+    active_train_tf = train_tf_soft if soft_labels_present else train_tf
+
+    distilled_train_ds = TensorLabelDataset(x_s, y_s, transform=active_train_tf)
+
     distilled_train_loader = DataLoader(
         distilled_train_ds,
         batch_size=int(args.batch_size),
@@ -531,6 +553,7 @@ def main():
         pin_memory=(device.type == "cuda"),
         drop_last=False,
     )
+
     sanity_loader = DataLoader(
         distilled_train_ds,
         batch_size=min(int(args.batch_size), len(distilled_train_ds)),
@@ -538,6 +561,7 @@ def main():
         num_workers=2,
         pin_memory=(device.type == "cuda"),
     )
+
 
     # Sanity check: values before/after transforms to catch normalization bugs.
     raw_preview = x_s[: min(len(x_s), int(args.batch_size))]
@@ -548,9 +572,9 @@ def main():
     except StopIteration:
         print("[sanity] distilled dataset empty?")
 
-    epochs = int(args.epochs) if args.epochs is not None else (100 if args.arch == "resnet18" else 200)
+    epochs = int(args.epochs) if args.epochs is not None else (300 if args.arch == "resnet18" else 1000)
 
-    soft_labels_present = torch.is_tensor(y_s) and y_s.dim() == 2 and y_s.dtype.is_floating_point
+
     use_kd_student = bool(args.use_soft_labels) and teacher_model is not None and (not soft_labels_present)
     if bool(args.use_soft_labels) and teacher_model is None:
         print("[warn] --use_soft_labels set but no --teacher_ckpt provided or failed to load; disabling KD.")
@@ -566,7 +590,7 @@ def main():
             pin_memory=(device.type == "cuda"),
         )
         t_acc_train_tf = evaluate(teacher_model, teacher_train_eval_loader, device)
-        print(f"[teacher] Acc on distilled train_loader (train_tf): {t_acc_train_tf:.2f}%")
+        print(f"[teacher] Acc on distilled train_loader (active_train_tf={'soft' if soft_labels_present else 'hard'}): {t_acc_train_tf:.2f}%")
         distilled_eval_ds = TensorLabelDataset(
             x_s, y_s, transform=make_test_transform(tensor_input=True)  # normalize for teacher
         )

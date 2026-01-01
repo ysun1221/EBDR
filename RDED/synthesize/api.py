@@ -171,33 +171,49 @@ def distill_dataset(
     use_soft_labels = bool(use_soft_labels or kwargs.get("soft_labels", False))
     kd_temp = float(kd_temp)
 
-    def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Build region-level soft labels: flatten m crops per synthetic image.
-        Returns x_flat [B*m,3,s,s] and y_flat [B*m,K] float.
-        """
-        if not use_soft_labels or x_syn.numel() == 0:
-            return x_syn, y_syn
-        cropper_soft = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)
-        xs_dev = x_syn.detach().to(device)
-        if xs_dev.dtype == torch.uint8:
-            xs_dev = xs_dev.float().div(255.0)
-        xs_dev = xs_dev.clamp(0.0, 1.0)
+def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
+    """
+    Correct RDED-style region relabeling:
+    - Regions are the fixed grid tiles used by mix_images (N = factor^2),
+      NOT random crops (K = num_crop).
+    Returns:
+      x_out: [B*N,3,ps,ps] if factor>1 else [B,3,H,W]
+      y_out: [B*N,K] soft labels (or [B,K] if factor==1)
+    """
+    if (not use_soft_labels) or x_syn.numel() == 0:
+        return x_syn, y_syn
 
-        crop_list = []
-        for img in xs_dev:
-            pcs = cropper_soft(img)  # [m,3,s,s] raw pixels
-            crop_list.append(pcs)
-        patches = torch.stack(crop_list, dim=0)  # [B,m,3,s,s]
-        B, m, C, H, W = patches.shape
-        flat_raw = patches.view(B * m, C, H, W)
+    xs = x_syn.detach().to(device)
+    if xs.dtype == torch.uint8:
+        xs = xs.float().div(255.0)
+    xs = xs.clamp(0.0, 1.0)
 
-        flat_norm = normalize(flat_raw)
+    B, C, H, W = xs.shape
+    f = int(factor)
+
+    if f == 1:
+        # N=1 => the only "region" is the whole distilled image (paper low-res setting)
+        x_regions = xs
+        x_norm = normalize(x_regions)
         with torch.no_grad():
-            logits = batched_forward(teacher, flat_norm, batch_size=selector_bs, device=device)
-            probs = torch.softmax(logits / kd_temp, dim=1).view(B, m, -1)
-            probs = probs.view(B * m, -1).detach().cpu()
-        return flat_raw.detach().cpu(), probs
+            logits = batched_forward(teacher, x_norm, batch_size=selector_bs, device=device)
+            probs = torch.softmax(logits / kd_temp, dim=1).detach().cpu()
+        return x_regions.detach().cpu(), probs
+
+    # factor>1: split into fixed grid tiles (regions)
+    ps = H // f
+    assert H % f == 0 and W % f == 0, "input_size must be divisible by factor"
+
+    # [B, C, f, ps, f, ps] -> [B, f, f, C, ps, ps] -> [B*f*f, C, ps, ps]
+    tiles = xs.view(B, C, f, ps, f, ps).permute(0, 2, 4, 1, 3, 5).contiguous()
+    x_regions = tiles.view(B * f * f, C, ps, ps)
+
+    x_norm = normalize(x_regions)
+    with torch.no_grad():
+        logits = batched_forward(teacher, x_norm, batch_size=selector_bs, device=device)
+        probs = torch.softmax(logits / kd_temp, dim=1).detach().cpu()
+
+    return x_regions.detach().cpu(), probs
 
         
     @torch.no_grad()
@@ -367,7 +383,7 @@ def distill_dataset(
         try:
             x_s, y_s = _distill_full(x.detach().cpu(), y_cpu)
             if use_soft_labels:
-                y_s = reconstruct_labels_multicrop(x_s)
+                x_s, y_s = _label_reconstruct_regions(x_s, y_s)
                 print("[api][return] y_s: SOFT", y_s.shape, y_s.dtype,
                     "row_sum[:3]=", y_s[:3].sum(1).tolist())
 
