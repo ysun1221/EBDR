@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.models.resnet import ResNet
+from torchvision import models
 
 from .utils_lib import (
     MultiRandomCrop,
@@ -18,6 +19,31 @@ from .utils_lib import (
     batched_forward,
     pad,
 )
+
+try:
+    from RDED.synthesize.models import ConvNet
+except Exception:
+    try:
+        from synthesize.models import ConvNet
+    except Exception:
+        ConvNet = None
+
+def build_resnet18_cifar(num_classes: int) -> nn.Module:
+    m = models.resnet18(weights=None)
+    # CIFAR stem
+    m.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    m.maxpool = nn.Identity()
+    m.fc = nn.Linear(m.fc.in_features, num_classes)
+    return m
+
+def build_resnet34_cifar(num_classes: int) -> nn.Module:
+    m = models.resnet34(weights=None)
+    # CIFAR stem
+    m.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    m.maxpool = nn.Identity()
+    m.fc = nn.Linear(m.fc.in_features, num_classes)
+    return m
+
 
 
 def distill_dataset(
@@ -61,6 +87,7 @@ def distill_dataset(
     y_s : [M]
         M ≈ per_class * (#classes present).
     """
+    
     debug = bool(kwargs.get("debug", False))
     use_full = bool(kwargs.get("full", True))
     print(f"[api] use_full={use_full} device={device} teacher_ckpt={teacher_ckpt} debug={debug}")
@@ -104,29 +131,25 @@ def distill_dataset(
         print(f"[api] Loaded teacher_ckpt arch={arch} dataset={dataset_name} num_classes={n_cls_ckpt} path={teacher_ckpt}")
 
         import torchvision.models as models
+        
 
         if arch == "resnet18":
-            teacher = models.resnet18(weights=None)
-            teacher.conv1 = nn.Conv2d(
-                3, 64,
-                kernel_size=3,
-                stride=1,
-                padding=1,
-                bias=False,
-            )
-            teacher.maxpool = nn.Identity()
-            teacher.fc = nn.Linear(teacher.fc.in_features, n_cls_ckpt)
+            teacher = build_resnet18_cifar(num_classes)
         elif arch == "resnet34":
-            teacher = models.resnet34(weights=None)
-            teacher.conv1 = nn.Conv2d(
-                3, 64,
-                kernel_size=3,
-                stride=1,
-                padding=1,
-                bias=False,
+            teacher = build_resnet34_cifar(num_classes)
+        elif arch == "convnet":
+            if ConvNet is None:
+                raise ValueError("ConvNet not available; cannot load convnet teacher.")
+            teacher = ConvNet(
+                num_classes=num_classes,
+                net_norm="batch",
+                net_depth=3,
+                net_width=128,
+                channel=3,
+                net_act="relu",
+                net_pooling="avgpooling",
+                im_size=(32, 32),
             )
-            teacher.maxpool = nn.Identity()
-            teacher.fc = nn.Linear(teacher.fc.in_features, n_cls_ckpt)
         else:
             raise ValueError(f"Unsupported arch in teacher_ckpt: {arch}")
 
@@ -171,49 +194,51 @@ def distill_dataset(
     use_soft_labels = bool(use_soft_labels or kwargs.get("soft_labels", False))
     kd_temp = float(kd_temp)
 
-def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
-    """
-    Correct RDED-style region relabeling:
-    - Regions are the fixed grid tiles used by mix_images (N = factor^2),
-      NOT random crops (K = num_crop).
-    Returns:
-      x_out: [B*N,3,ps,ps] if factor>1 else [B,3,H,W]
-      y_out: [B*N,K] soft labels (or [B,K] if factor==1)
-    """
-    if (not use_soft_labels) or x_syn.numel() == 0:
-        return x_syn, y_syn
+    
 
-    xs = x_syn.detach().to(device)
-    if xs.dtype == torch.uint8:
-        xs = xs.float().div(255.0)
-    xs = xs.clamp(0.0, 1.0)
+    def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
+        """
+        Correct RDED-style region relabeling:
+        - Regions are the fixed grid tiles used by mix_images (N = factor^2),
+        NOT random crops (K = num_crop).
+        Returns:
+        x_out: [B*N,3,ps,ps] if factor>1 else [B,3,H,W]
+        y_out: [B*N,K] soft labels (or [B,K] if factor==1)
+        """
+        if (not use_soft_labels) or x_syn.numel() == 0:
+            return x_syn, y_syn
 
-    B, C, H, W = xs.shape
-    f = int(factor)
+        xs = x_syn.detach().to(device)
+        if xs.dtype == torch.uint8:
+            xs = xs.float().div(255.0)
+        xs = xs.clamp(0.0, 1.0)
 
-    if f == 1:
-        # N=1 => the only "region" is the whole distilled image (paper low-res setting)
-        x_regions = xs
+        B, C, H, W = xs.shape
+        f = int(factor)
+
+        if f == 1:
+            # N=1 => the only "region" is the whole distilled image (paper low-res setting)
+            x_regions = xs
+            x_norm = normalize(x_regions)
+            with torch.no_grad():
+                logits = batched_forward(teacher, x_norm, batch_size=selector_bs, device=device)
+                probs = torch.softmax(logits / kd_temp, dim=1).detach().cpu()
+            return x_regions.detach().cpu(), probs
+
+        # factor>1: split into fixed grid tiles (regions)
+        ps = H // f
+        assert H % f == 0 and W % f == 0, "input_size must be divisible by factor"
+
+        # [B, C, f, ps, f, ps] -> [B, f, f, C, ps, ps] -> [B*f*f, C, ps, ps]
+        tiles = xs.view(B, C, f, ps, f, ps).permute(0, 2, 4, 1, 3, 5).contiguous()
+        x_regions = tiles.view(B * f * f, C, ps, ps)
+
         x_norm = normalize(x_regions)
         with torch.no_grad():
             logits = batched_forward(teacher, x_norm, batch_size=selector_bs, device=device)
             probs = torch.softmax(logits / kd_temp, dim=1).detach().cpu()
+
         return x_regions.detach().cpu(), probs
-
-    # factor>1: split into fixed grid tiles (regions)
-    ps = H // f
-    assert H % f == 0 and W % f == 0, "input_size must be divisible by factor"
-
-    # [B, C, f, ps, f, ps] -> [B, f, f, C, ps, ps] -> [B*f*f, C, ps, ps]
-    tiles = xs.view(B, C, f, ps, f, ps).permute(0, 2, 4, 1, 3, 5).contiguous()
-    x_regions = tiles.view(B * f * f, C, ps, ps)
-
-    x_norm = normalize(x_regions)
-    with torch.no_grad():
-        logits = batched_forward(teacher, x_norm, batch_size=selector_bs, device=device)
-        probs = torch.softmax(logits / kd_temp, dim=1).detach().cpu()
-
-    return x_regions.detach().cpu(), probs
 
         
     @torch.no_grad()
@@ -348,7 +373,8 @@ def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
                 train_dir=str(train_dir),
                 workers=0,
             )
-            init_images(args, model=teacher_use)
+            with torch.no_grad():
+                init_images(args, model=teacher_use)
 
             syn_ds = RDEDImageFolder(
                 classes=list(range(len(cls_list))),
@@ -382,6 +408,19 @@ def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
         print("[api] TRY _distill_full() ...")
         try:
             x_s, y_s = _distill_full(x.detach().cpu(), y_cpu)
+            if debug and teacher is not None and isinstance(y_s, torch.Tensor) and y_s.dim() == 1:
+                with torch.no_grad():
+                    # x_s is raw in [0,1]; teacher expects normalized
+                    xs_dev = x_s.to(device)
+                    if xs_dev.dtype == torch.uint8:
+                        xs_dev = xs_dev.float().div(255.0)
+                    xs_dev = xs_dev.clamp(0.0, 1.0)
+
+                    xs_norm = normalize(xs_dev)
+                    logits = batched_forward(teacher, xs_norm, batch_size=selector_bs, device=device)
+                    pred = logits.argmax(dim=1).detach().cpu()
+                    acc = (pred == y_s).float().mean().item() * 100.0
+                    print(f"[DIAG] teacher acc on distilled vs HARD y_s (pre-soft): {acc:.2f}%")
             if use_soft_labels:
                 x_s, y_s = _label_reconstruct_regions(x_s, y_s)
                 print("[api][return] y_s: SOFT", y_s.shape, y_s.dtype,
@@ -404,8 +443,8 @@ def _label_reconstruct_regions(x_syn: torch.Tensor, y_syn: torch.Tensor):
                     print(f"[RDED-API] distill done (full): x_s={tuple(x_s.shape)} soft_labels={getattr(y_s, 'shape', None)}")
             return x_s, y_s
         except Exception as e:
-            if debug:
-                print(f"[RDED-API] full distill failed, falling back to in-memory: {e}")
+            print(f"[RDED-API] full distill failed, falling back to in-memory: {e}")
+            raise
 
     # ---------------------------
     # Official-equivalent in-memory RDED synthesis fallback

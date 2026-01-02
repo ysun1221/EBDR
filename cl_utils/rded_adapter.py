@@ -281,13 +281,19 @@ class RDEDDistiller:
         if self.backend is None:
             raise RuntimeError("rded backend not found, _run_rded")
         # call backend
-        x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+        #x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+        out = self.backend(x, y, per_class, self.cfg, device)
+        if isinstance(out, tuple) and len(out) == 3:
+            x_s, y_s, y_hard = out
+        else:
+            x_s, y_s = out
+            y_hard = None
         # check output
         if not isinstance(x_s, torch.Tensor) or not isinstance(y_s, torch.Tensor):
             raise TypeError("RDED backend not return (Tensor, Tensor), _run_rded")
         if x_s.dim() != 4 or y_s.dim() != 1 or x_s.shape[0] != y_s.shape[0]:
             raise ValueError("backend not returning shape[m,c,h,w] and [m], _run_rded")
-        return x_s, y_s
+        return x_s, y_s, y_hard
 
     
     def _resolve_backend(self) -> Optional[Callable]:

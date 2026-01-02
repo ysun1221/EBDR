@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader, Dataset, TensorDataset
 import torchvision
 from torchvision import transforms
 from torchvision.utils import save_image
+from torchvision import models
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -32,6 +33,15 @@ from cl_utils.rded_adapter import RDEDDistiller
 # CIFAR-100 stats used by both teacher and student to avoid normalization mismatch.
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD  = (0.229, 0.224, 0.225)
+
+# near the top of eval_rded_cifar100_norm.py
+try:
+    from RDED.synthesize.models import ConvNet
+except Exception:
+    try:
+        from synthesize.models import ConvNet
+    except Exception:
+        ConvNet = None
 
 
 def resolve_rded_root(user_root: str, main_py_rel: str) -> Path:
@@ -204,22 +214,55 @@ def build_teacher(arch: str, device: torch.device, num_classes: int = 100) -> nn
     m.fc = nn.Linear(m.fc.in_features, num_classes)
     return m.to(device)
 
+def build_resnet18_cifar(num_classes: int) -> nn.Module:
+    m = models.resnet18(weights=None)
+    m.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    m.maxpool = nn.Identity()
+    m.fc = nn.Linear(m.fc.in_features, num_classes)
+    return m
+
+def build_resnet34_cifar(num_classes: int) -> nn.Module:
+    m = models.resnet34(weights=None)
+    m.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    m.maxpool = nn.Identity()
+    m.fc = nn.Linear(m.fc.in_features, num_classes)
+    return m
 
 def load_teacher(ckpt_path: str, arch: Optional[str], device: torch.device, num_classes: int = 100) -> nn.Module:
-    ckpt = torch.load(ckpt_path, map_location=device)
-    arch_final = ckpt.get("arch", arch)
-    if arch_final is None:
-        arch_final = "resnet34"  # sensible default if not provided
-    num_classes_ckpt = int(ckpt.get("num_classes", num_classes))
-    if arch_final not in ("resnet18", "resnet34"):
-        raise ValueError(f"Unsupported teacher arch '{arch_final}'; expected resnet18/resnet34 or include arch in ckpt.")
-    teacher = build_teacher(arch_final, device=device, num_classes=num_classes_ckpt)
-    state = ckpt["model_state"] if "model_state" in ckpt else ckpt
-    teacher.load_state_dict(state)
-    teacher.eval()
-    for p in teacher.parameters():
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+
+    arch_final = (arch or "").lower()
+    if isinstance(ckpt, dict) and "arch" in ckpt:
+        arch_final = str(ckpt["arch"]).lower()
+
+    if arch_final == "resnet18":
+        model = build_resnet18_cifar(num_classes)
+    elif arch_final == "resnet34":
+        model = build_resnet34_cifar(num_classes)
+    elif arch_final == "convnet":
+        if ConvNet is None:
+            raise ValueError("ConvNet not available; make sure RDED is importable.")
+        model = ConvNet(
+            num_classes=num_classes,
+            net_norm="batch",
+            net_depth=3,
+            net_width=128,
+            channel=3,
+            net_act="relu",
+            net_pooling="avgpooling",
+            im_size=(32, 32),
+        )
+    else:
+        raise ValueError(f"Unsupported teacher arch '{arch_final}'")
+
+    state = ckpt["model_state"] if isinstance(ckpt, dict) and "model_state" in ckpt else ckpt
+    model.load_state_dict(state, strict=True)
+
+    model = model.to(device).eval()
+    for p in model.parameters():
         p.requires_grad = False
-    return teacher
+    return model
+
 
 
 class TensorLabelDataset(Dataset):
@@ -266,6 +309,47 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> floa
         total += int(yb.numel())
     return 100.0 * correct / max(1, total)
 
+def rand_bbox(W, H, lam):
+    cut_rat = np.sqrt(1.0 - lam)
+    cut_w = max(1, int(W * cut_rat))
+    cut_h = max(1, int(H * cut_rat))
+
+    cx = np.random.randint(W)
+    cy = np.random.randint(H)
+
+    x1 = np.clip(cx - cut_w // 2, 0, W)
+    x2 = np.clip(cx + cut_w // 2, 0, W)
+    y1 = np.clip(cy - cut_h // 2, 0, H)
+    y2 = np.clip(cy + cut_h // 2, 0, H)
+
+    # also enforce non-empty after clipping
+    if x2 <= x1: x2 = min(W, x1 + 1)
+    if y2 <= y1: y2 = min(H, y1 + 1)
+    return x1, y1, x2, y2
+
+
+def apply_cutmix(xb: torch.Tensor, yb: torch.Tensor, alpha: float = 1.0, p: float = 0.5):
+    """
+    xb: [B,C,H,W]
+    yb: [B] (hard) or [B,K] (soft)
+    returns: xb_mixed, y_a, y_b, lam
+    """
+    if alpha <= 0 or np.random.rand() > p:
+        return xb, yb, yb, 1.0
+
+    lam = np.random.beta(alpha, alpha)
+    rand_index = torch.randperm(xb.size(0), device=xb.device)
+
+    y_a = yb
+    y_b = yb[rand_index]
+
+    _, _, H, W = xb.shape
+    x1, y1, x2, y2 = rand_bbox(W, H, lam)
+    xb[:, :, y1:y2, x1:x2] = xb[rand_index, :, y1:y2, x1:x2]
+
+    # adjust lambda based on actual area swapped
+    lam = 1.0 - ((x2 - x1) * (y2 - y1) / (W * H))
+    return xb, y_a, y_b, float(lam)
 
 def train_model(
     model: nn.Module,
@@ -298,34 +382,45 @@ def train_model(
 
     for _ in range(epochs):
         model.train()
+        cutmix_alpha = 0  # paper-like
+        cutmix_prob  = 0
+
         for xb, yb in train_loader:
             xb = xb.to(device, non_blocking=True)
             yb = yb.to(device, non_blocking=True)
+
+            # --- CutMix ---
+            xb, y_a, y_b, lam = apply_cutmix(xb, yb, alpha=cutmix_alpha, p=cutmix_prob)
+
+            if not printed_mode:
+                print(f"[cutmix] lam={lam:.3f} (p={cutmix_prob}, alpha={cutmix_alpha})")
+
+
             opt.zero_grad(set_to_none=True)
             logits = model(xb)
-            soft_targets = torch.is_floating_point(yb) and yb.dim() == 2
+
+            soft_targets = torch.is_floating_point(y_a) and y_a.dim() == 2
+
             if soft_targets:
+                # soft labels: just mix the target distributions
+                y_mix = lam * y_a + (1.0 - lam) * y_b
                 log_p = F.log_softmax(logits / kd_temp, dim=1)
-                loss = F.kl_div(log_p, yb, reduction="batchmean") * (kd_temp * kd_temp)
+                loss = F.kl_div(log_p, y_mix, reduction="batchmean") * (kd_temp * kd_temp)
                 if not printed_mode:
-                    print("[train] USING SOFT labels:", yb.shape, yb.dtype)
+                    print("[train] USING SOFT labels + CutMix:", y_mix.shape, y_mix.dtype)
             else:
-                loss = criterion(logits, yb.long())
+                # hard labels: mix CE losses
+                loss = lam * criterion(logits, y_a.long()) + (1.0 - lam) * criterion(logits, y_b.long())
                 if not printed_mode:
-                    print("[train] USING HARD labels:", yb.shape, yb.dtype)
+                    print("[train] USING HARD labels + CutMix:", y_a.shape, y_a.dtype)
+
             printed_mode = True
 
-            if teacher is not None and kd_alpha > 0 and (not soft_targets):
-                with torch.no_grad():
-                    t_logits = teacher(xb)
-                kd_loss = F.kl_div(
-                    F.log_softmax(logits / kd_temp, dim=1),
-                    F.softmax(t_logits / kd_temp, dim=1),
-                    reduction="batchmean",
-                ) * (kd_temp * kd_temp)
-                loss = (1.0 - kd_alpha) * loss + kd_alpha * kd_loss
+            # If you still want KD, do it regardless of hard/soft labels (optional)
+            # but at least do it in the hard-label branch as you currently do.
             loss.backward()
             opt.step()
+
         scheduler.step()
 
     test_acc = evaluate(model, test_loader, device)
@@ -572,7 +667,7 @@ def main():
     except StopIteration:
         print("[sanity] distilled dataset empty?")
 
-    epochs = int(args.epochs) if args.epochs is not None else (300 if args.arch == "resnet18" else 1000)
+    epochs = int(args.epochs) if args.epochs is not None else (500 if args.arch == "resnet18" else 1000)
 
 
     use_kd_student = bool(args.use_soft_labels) and teacher_model is not None and (not soft_labels_present)

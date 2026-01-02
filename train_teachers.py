@@ -17,6 +17,13 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Subset, random_split
 from torchvision import datasets, transforms, models
+try:
+    from RDED.synthesize.models import ConvNet
+except Exception:
+    try:
+        from synthesize.models import ConvNet  # fallback if RDED is on PYTHONPATH
+    except Exception:
+        ConvNet = None
 
 
 # -------------------------
@@ -38,13 +45,29 @@ def build_model(arch: str, num_classes: int, device: torch.device) -> nn.Module:
         model = models.resnet18(weights=None)
     elif arch == "resnet34":
         model = models.resnet34(weights=None)
+    elif arch == "convnet":
+        if ConvNet is None:
+            raise ValueError("ConvNet not available; ensure RDED is on PYTHONPATH.")
+        model = ConvNet(
+            num_classes=num_classes,
+            net_norm="batch",
+            net_depth=3,
+            net_width=128,
+            channel=3,
+            net_act="relu",
+            net_pooling="avgpooling",
+            im_size=(32, 32),
+        )
     else:
-        raise ValueError("Only resnet18/resnet34 supported (to match your RDED api).")
+        raise ValueError("Only resnet18/resnet34/convnet supported (to match your RDED api).")
 
     # CIFAR stem
-    model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
-    model.maxpool = nn.Identity()
-    model.fc = nn.Linear(model.fc.in_features, num_classes)
+    if hasattr(model, "conv1"):
+        model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+    if hasattr(model, "maxpool"):
+        model.maxpool = nn.Identity()
+    if hasattr(model, "fc"):
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
     return model.to(device)
 
 
@@ -357,7 +380,7 @@ def main():
     parser = argparse.ArgumentParser("Train strong teacher model(s) for RDED on CIFAR-10/100.")
     parser.add_argument("--dataset", type=str, default="cifar100", choices=["cifar10", "cifar100"])
     parser.add_argument("--data_root", type=str, default="./data")
-    parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "resnet34"])
+    parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "resnet34", "convnet"])
     parser.add_argument("--num_teachers", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--warmup_epochs", type=int, default=5)
