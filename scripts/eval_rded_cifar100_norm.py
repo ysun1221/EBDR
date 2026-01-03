@@ -34,6 +34,12 @@ from cl_utils.rded_adapter import RDEDDistiller
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD  = (0.229, 0.224, 0.225)
 
+NORM_NONE_MEAN = (0.0, 0.0, 0.0)
+NORM_NONE_STD  = (1.0, 1.0, 1.0)
+
+CIFAR100_MEAN = (0.5071, 0.4867, 0.4408)
+CIFAR100_STD  = (0.2675, 0.2565, 0.2761)
+
 # near the top of eval_rded_cifar100_norm.py
 try:
     from RDED.synthesize.models import ConvNet
@@ -112,17 +118,19 @@ def make_train_transform_soft(train_aug: int, factor: int = 2, tensor_input: boo
     ops = []
     if train_aug:
         ops += [
-            ShufflePatches(factor),
-            transforms.RandomResizedCrop(
-                size=input_size,
-                scale=(1.0 / factor, max_scale_crops),
-                antialias=True,
-            ),
+            transforms.RandomCrop(input_size, padding=4),
+            #ShufflePatches(factor),
+            #transforms.RandomResizedCrop(
+             #   size=input_size,
+              #  scale=(1.0 / factor, max_scale_crops),
+               # antialias=True,
+            #),
             transforms.RandomHorizontalFlip(),
         ]
     if not tensor_input:
         ops.append(transforms.ToTensor())
-    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    #ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    ops.append(transforms.Normalize(MEAN, STD))
     return transforms.Compose(ops)
 
 
@@ -131,17 +139,19 @@ def make_train_transform(train_aug, tensor_input=True, factor=1, input_size=32,
     ops = []
     if train_aug:
         ops += [
-            ShufflePatches(factor),  # harmless when factor=1
-            transforms.RandomResizedCrop(
-                size=input_size,
-                scale=(min_scale_crops, max_scale_crops),
-                antialias=True,
-            ),
+            transforms.RandomCrop(input_size, padding=4),
+            #ShufflePatches(factor),  # harmless when factor=1
+            #transforms.RandomResizedCrop(
+             #   size=input_size,
+              #  scale=(min_scale_crops, max_scale_crops),
+               # antialias=True,
+            #),
             transforms.RandomHorizontalFlip(),
         ]
     if not tensor_input:
         ops.append(transforms.ToTensor())
-    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    #ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    ops.append(transforms.Normalize(MEAN, STD))
     return transforms.Compose(ops)
 
 
@@ -149,7 +159,8 @@ def make_test_transform(tensor_input: bool = False):
     ops = []
     if not tensor_input:
         ops.append(transforms.ToTensor())
-    ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    #ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
+    ops.append(transforms.Normalize(MEAN, STD))
     return transforms.Compose(ops)
 
 
@@ -323,8 +334,11 @@ class TensorLabelDataset(Dataset):
 
 
 def denorm_for_save(x: torch.Tensor) -> torch.Tensor:
-    mean = torch.tensor(IMAGENET_MEAN, device=x.device).view(1, 3, 1, 1)
-    std = torch.tensor(IMAGENET_STD, device=x.device).view(1, 3, 1, 1)
+    #mean = torch.tensor(IMAGENET_MEAN, device=x.device).view(1, 3, 1, 1)
+    #std = torch.tensor(IMAGENET_STD, device=x.device).view(1, 3, 1, 1)
+
+    mean = torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1)
+    std = torch.tensor(STD, device=x.device).view(1, 3, 1, 1)
 
     x_disp = x
 
@@ -420,8 +434,8 @@ def train_model(
 
     for _ in range(epochs):
         model.train()
-        cutmix_alpha = 0.1  # paper-like
-        cutmix_prob  = 0.1
+        cutmix_alpha = 0.0  # paper-like
+        cutmix_prob  = 0.0
 
         for xb, yb in train_loader:
             xb = xb.to(device, non_blocking=True)
@@ -442,16 +456,18 @@ def train_model(
             if soft_targets:
                 # soft labels are assumed to already be probabilities (sum to 1)
                 y_mix = lam * y_a + (1.0 - lam) * y_b
+                y_mix = y_mix.clamp_min(1e-12)
+                y_mix = y_mix / y_mix.sum(dim=1, keepdim=True)
 
-                T = float(kd_temp)  # <-- IMPORTANT: match distiller's label temperature
-                log_p = F.log_softmax(logits / T, dim=1)
-                loss = F.kl_div(log_p, y_mix, reduction="batchmean") * (T * T)
-                #log_p = F.log_softmax(logits, dim=1)
-                #loss = F.kl_div(log_p, y_mix, reduction="batchmean")
+                #T = float(kd_temp)  # <-- IMPORTANT: match distiller's label temperature
+                #log_p = F.log_softmax(logits / T, dim=1)
+                #loss = F.kl_div(log_p, y_mix, reduction="batchmean") * (T * T)
+                log_p = F.log_softmax(logits, dim=1)
+                loss = -(y_mix * log_p).sum(dim=1).mean()
 
                 if not printed_mode:
                     row_sum = y_mix.sum(dim=1)
-                    print(f"[train] USING SOFT labels (T={T}): {y_mix.shape} {y_mix.dtype}")
+                    #print(f"[train] USING SOFT labels (T={T}): {y_mix.shape} {y_mix.dtype}")
                     print(f"[train][soft] y_mix row_sum mean/min/max: "
                         f"{float(row_sum.mean()):.4f}/{float(row_sum.min()):.4f}/{float(row_sum.max()):.4f}")
 
@@ -512,6 +528,7 @@ def sample_random_baseline(x: torch.Tensor, y: torch.Tensor, ipc: int, seed: int
 
 def main():
     ap = argparse.ArgumentParser("CIFAR-100 RDED eval with consistent normalization")
+    ap.add_argument("--norm", type=str, default="cifar100", choices=["none", "cifar100", "imagenet"])
     ap.add_argument("--data_root", type=str, default="./data")
     ap.add_argument("--rded_root", type=str, required=True)
     ap.add_argument("--teacher_ckpt", type=str, default=None)
@@ -554,6 +571,14 @@ def main():
     ap.add_argument("--run_random_baseline", type=int, default=0)
 
     args = ap.parse_args()
+    global MEAN, STD
+    if args.norm == "none":
+        MEAN, STD = NORM_NONE_MEAN, NORM_NONE_STD
+    elif args.norm == "cifar100":
+        MEAN, STD = CIFAR100_MEAN, CIFAR100_STD
+    else:
+        MEAN, STD = IMAGENET_MEAN, IMAGENET_STD
+
     import sys
     sys.argv = [sys.argv[0]]
 
@@ -686,11 +711,44 @@ def main():
     else:
         y_s = torch.tensor([int(yy) for yy in items_y], dtype=torch.long)        # [N]
 
-    print_stats("distilled", x_s, y_s)
+    # ---- Ensure soft labels are valid probabilities ----
     if torch.is_tensor(y_s) and y_s.dim() == 2:
-        print(f"[distilled] labels are SOFT float, shape={tuple(y_s.shape)} row_sum_first3={y_s[:3].sum(1).tolist()}")
+        with torch.no_grad():
+            y_min = float(y_s.min())
+            y_max = float(y_s.max())
+            row_sum = y_s.sum(dim=1)
+            rs_mean = float(row_sum.mean())
+            rs_min = float(row_sum.min())
+            rs_max = float(row_sum.max())
+
+        print_stats("distilled_pre_fix", x_s, y_s)
+        print(f"[distilled_pre_fix] y range=({y_min:.4f},{y_max:.4f}) row_sum mean/min/max={rs_mean:.4f}/{rs_min:.4f}/{rs_max:.4f}")
+
+        # Heuristic: if labels aren't in [0,1] OR row sums aren't ~1, treat as logits and softmax them.
+        needs_softmax = (y_min < -1e-4) or (y_max > 1.0 + 1e-4) or (abs(rs_mean - 1.0) > 1e-2)
+
+        if needs_softmax:
+            # Convert logits -> probabilities
+            y_s = F.softmax(y_s, dim=1)
+            print("[distilled_fix] Applied softmax to y_s (treated as logits).")
+        else:
+            # Already probs; just renormalize to be safe
+            y_s = y_s.clamp_min(1e-12)
+            y_s = y_s / y_s.sum(dim=1, keepdim=True)
+            print("[distilled_fix] Renormalized y_s (treated as probs).")
+
+        with torch.no_grad():
+            row_sum2 = y_s.sum(dim=1)
+            print(f"[distilled_fix] row_sum mean/min/max={float(row_sum2.mean()):.4f}/{float(row_sum2.min()):.4f}/{float(row_sum2.max()):.4f}")
+            maxp = y_s.max(dim=1).values
+            ent = -(y_s.clamp_min(1e-12) * y_s.clamp_min(1e-12).log()).sum(dim=1)
+            print(f"[distilled_fix] maxP mean={float(maxp.mean()):.4f} min={float(maxp.min()):.4f} max={float(maxp.max()):.4f} | entropy mean={float(ent.mean()):.4f}")
+
+        print_stats("distilled", x_s, y_s)
     else:
+        print_stats("distilled", x_s, y_s)
         print(f"[distilled] labels are hard int64, shape={tuple(y_s.shape)}")
+
     if float(x_s.min()) < -1e-3 or float(x_s.max()) > 1.0 + 1e-3:
         print(f"[warn] distilled images outside [0,1]: min={float(x_s.min()):.4f} max={float(x_s.max()):.4f}")
     else:
@@ -781,8 +839,10 @@ def main():
         momentum=float(args.momentum),
         weight_decay=float(args.weight_decay),
         train_loader=distilled_train_loader,
-        teacher=teacher_model if use_kd_student else None,
-        kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
+        #teacher=teacher_model if use_kd_student else None,
+        teacher=teacher_model if (teacher_model is not None and args.kd_alpha > 0) else None,
+        #kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
+        kd_alpha=float(args.kd_alpha) if (teacher_model is not None) else 0.0,
         kd_temp=float(args.kd_temp),
     )
     print(f"[RDED] Test acc: {test_acc:.2f}% | Train acc: {train_acc:.2f}%")
@@ -811,8 +871,10 @@ def main():
             momentum=float(args.momentum),
             weight_decay=float(args.weight_decay),
             train_loader=rand_loader,
-            teacher=teacher_model if use_kd_student else None,
-            kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
+            #teacher=teacher_model if use_kd_student else None,
+            teacher=teacher_model if (teacher_model is not None and args.kd_alpha > 0) else None,
+            #kd_alpha=float(args.kd_alpha) if use_kd_student else 0.0,
+            kd_alpha=float(args.kd_alpha) if (teacher_model is not None) else 0.0,
             kd_temp=float(args.kd_temp),
         )
         print(f"[Random] Test acc: {rand_test_acc:.2f}% | Train acc: {rand_train_acc:.2f}%")
