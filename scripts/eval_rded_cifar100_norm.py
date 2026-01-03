@@ -80,12 +80,44 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+class ShufflePatches(torch.nn.Module):
+    def __init__(self, factor: int):
+        super().__init__()
+        self.factor = int(factor)
 
-def make_train_transform(train_aug: int, tensor_input: bool = False):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [C,H,W] tensor
+        f = self.factor
+        if f <= 1:
+            return x
+        C, H, W = x.shape
+        ps_h = H // f
+        ps_w = W // f
+        assert H % f == 0 and W % f == 0
+
+        # split into grid patches
+        patches = x.view(C, f, ps_h, f, ps_w).permute(1, 3, 0, 2, 4).contiguous()
+        patches = patches.view(f * f, C, ps_h, ps_w)
+
+        # shuffle patches
+        idx = torch.randperm(f * f, device=x.device)
+        patches = patches[idx]
+
+        # reassemble
+        patches = patches.view(f, f, C, ps_h, ps_w).permute(2, 0, 3, 1, 4).contiguous()
+        return patches.view(C, H, W)
+
+
+def make_train_transform_soft(train_aug: int, factor: int = 2, tensor_input: bool = True, input_size: int = 32, max_scale_crops: float = 1.0):
     ops = []
     if train_aug:
         ops += [
-            transforms.RandomCrop(32, padding=4),
+            ShufflePatches(factor),
+            transforms.RandomResizedCrop(
+                size=input_size,
+                scale=(1.0 / factor, max_scale_crops),
+                antialias=True,
+            ),
             transforms.RandomHorizontalFlip(),
         ]
     if not tensor_input:
@@ -93,18 +125,24 @@ def make_train_transform(train_aug: int, tensor_input: bool = False):
     ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return transforms.Compose(ops)
 
-def make_train_transform_soft(train_aug: int, tensor_input: bool = True):
+
+def make_train_transform(train_aug, tensor_input=True, factor=1, input_size=32,
+                         min_scale_crops=0.08, max_scale_crops=1.0):
     ops = []
     if train_aug:
         ops += [
-            transforms.RandomCrop(32, padding=4),
+            ShufflePatches(factor),  # harmless when factor=1
+            transforms.RandomResizedCrop(
+                size=input_size,
+                scale=(min_scale_crops, max_scale_crops),
+                antialias=True,
+            ),
             transforms.RandomHorizontalFlip(),
         ]
     if not tensor_input:
         ops.append(transforms.ToTensor())
     ops.append(transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return transforms.Compose(ops)
-
 
 
 def make_test_transform(tensor_input: bool = False):
@@ -382,8 +420,8 @@ def train_model(
 
     for _ in range(epochs):
         model.train()
-        cutmix_alpha = 0  # paper-like
-        cutmix_prob  = 0
+        cutmix_alpha = 0.1  # paper-like
+        cutmix_prob  = 0.1
 
         for xb, yb in train_loader:
             xb = xb.to(device, non_blocking=True)
@@ -402,12 +440,21 @@ def train_model(
             soft_targets = torch.is_floating_point(y_a) and y_a.dim() == 2
 
             if soft_targets:
-                # soft labels: just mix the target distributions
+                # soft labels are assumed to already be probabilities (sum to 1)
                 y_mix = lam * y_a + (1.0 - lam) * y_b
-                log_p = F.log_softmax(logits / kd_temp, dim=1)
-                loss = F.kl_div(log_p, y_mix, reduction="batchmean") * (kd_temp * kd_temp)
+
+                T = float(kd_temp)  # <-- IMPORTANT: match distiller's label temperature
+                log_p = F.log_softmax(logits / T, dim=1)
+                loss = F.kl_div(log_p, y_mix, reduction="batchmean") * (T * T)
+                #log_p = F.log_softmax(logits, dim=1)
+                #loss = F.kl_div(log_p, y_mix, reduction="batchmean")
+
                 if not printed_mode:
-                    print("[train] USING SOFT labels + CutMix:", y_mix.shape, y_mix.dtype)
+                    row_sum = y_mix.sum(dim=1)
+                    print(f"[train] USING SOFT labels (T={T}): {y_mix.shape} {y_mix.dtype}")
+                    print(f"[train][soft] y_mix row_sum mean/min/max: "
+                        f"{float(row_sum.mean()):.4f}/{float(row_sum.min()):.4f}/{float(row_sum.max()):.4f}")
+
             else:
                 # hard labels: mix CE losses
                 loss = lam * criterion(logits, y_a.long()) + (1.0 - lam) * criterion(logits, y_b.long())
@@ -415,6 +462,20 @@ def train_model(
                     print("[train] USING HARD labels + CutMix:", y_a.shape, y_a.dtype)
 
             printed_mode = True
+
+            # ---- KD term (optional, helps a lot when KD teacher is strong) ----
+            if teacher is not None and kd_alpha > 0:
+                with torch.no_grad():
+                    t_logits = teacher(xb)
+
+                kd_loss = F.kl_div(
+                    F.log_softmax(logits / kd_temp, dim=1),
+                    F.softmax(t_logits / kd_temp, dim=1),
+                    reduction="batchmean",
+                ) * (kd_temp * kd_temp)
+
+                loss = (1.0 - kd_alpha) * loss + kd_alpha * kd_loss
+
 
             # If you still want KD, do it regardless of hard/soft labels (optional)
             # but at least do it in the hard-label branch as you currently do.
@@ -454,6 +515,9 @@ def main():
     ap.add_argument("--data_root", type=str, default="./data")
     ap.add_argument("--rded_root", type=str, required=True)
     ap.add_argument("--teacher_ckpt", type=str, default=None)
+    ap.add_argument("--kd_teacher_ckpt", type=str, default=None,
+                help="Checkpoint used ONLY for KD during student training (can differ from distillation teacher_ckpt).")
+
     ap.add_argument("--output_dir", type=str, default="distill_outputs")
 
     ap.add_argument("--ipc", type=int, default=10)
@@ -537,17 +601,24 @@ def main():
 
     per_class = int(args.rded_per_class) if args.rded_per_class is not None else int(args.ipc)
 
-    train_tf = make_train_transform(args.train_aug, tensor_input=True)
-    train_tf_soft = make_train_transform_soft(args.train_aug, tensor_input=True)
+    train_tf = make_train_transform(args.train_aug, tensor_input=True, factor=args.factor, input_size=32, max_scale_crops=1.0)
+    train_tf_soft = make_train_transform_soft(args.train_aug, factor=args.factor, tensor_input=True)
 
 
     teacher_model: Optional[nn.Module] = None
     if args.teacher_ckpt:
         teacher_model = load_teacher(args.teacher_ckpt, arch=args.kd_teacher_arch, device=device, num_classes=100)
-        if args.eval_teacher:
-            teacher_acc = evaluate(teacher_model, test_loader, device)
-            print(f"[teacher] Test acc: {teacher_acc:.2f}% (arch={args.kd_teacher_arch})")
-
+        kd_ckpt = args.kd_teacher_ckpt or args.teacher_ckpt
+        if kd_ckpt:
+            teacher_model = load_teacher(
+                kd_ckpt,
+                arch=args.kd_teacher_arch,
+                device=device,
+                num_classes=100
+            )
+            if args.eval_teacher:
+                teacher_acc = evaluate(teacher_model, test_loader, device)
+                print(f"[teacher] Test acc: {teacher_acc:.2f}% (arch={args.kd_teacher_arch})")
         # Debug A: teacher on initial real samples with exact train_tf
         g = torch.Generator(device=x_train.device).manual_seed(args.seed + 7)
         idxs = []
@@ -582,10 +653,12 @@ def main():
         purity_filter=bool(args.purity_filter),
         use_soft_labels=bool(args.use_soft_labels),
         kd_temp=float(args.kd_temp),
+        teacher_arch=str(args.kd_teacher_arch) if args.kd_teacher_arch else None,
         selector_bs=int(args.rded_gather_bs),
     )
     if args.teacher_ckpt:
         cfg["teacher_ckpt"] = args.teacher_ckpt
+    cfg["teacher_arch"] = str(args.kd_teacher_arch) if args.kd_teacher_arch else None
 
     main_py_rel = "scripts/rded_bridge.py"
     try:

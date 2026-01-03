@@ -56,6 +56,7 @@ def distill_dataset(
     seed: int = 1,
     device: str = "cuda",
     teacher_ckpt: Optional[str] = None,
+    teacher_arch=None,
     use_soft_labels: bool = False,
     kd_temp: float = 4.0,
     **kwargs: Any,
@@ -115,6 +116,7 @@ def distill_dataset(
     dataset_name = "cifar100"
 
     if teacher_ckpt is not None:
+        arch_final = str(teacher_arch).lower()
         ckpt = torch.load(teacher_ckpt, map_location=device)
 
         sd = ckpt["model_state"] if isinstance(ckpt, dict) and "model_state" in ckpt else ckpt
@@ -247,14 +249,6 @@ def distill_dataset(
         if xs.dtype == torch.uint8:
             xs = xs.float().div(255.0)
         xs = xs.clamp(0.0, 1.0)
-
-        # IMPORTANT: if factor==1, do NOT random-crop for label reconstruction.
-        # Use the full image so labels match how you train/eval.
-        if factor <= 1:
-            x_in = normalize(xs)
-            logits = batched_forward(teacher, x_in, batch_size=selector_bs, device=device)
-            probs = torch.softmax(logits / kd_temp, dim=1)
-            return probs.detach().cpu().float()
 
         # otherwise, do the normal multicrop path
         cropper = MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor)

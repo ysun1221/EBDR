@@ -55,13 +55,15 @@ def main():
     try:
         try:
             from RDED.synthesize.api import distill_dataset
+            import inspect
+            print(inspect.signature(distill_dataset))
         except Exception:
             from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
     finally:
         sys.argv = old_argv
 
     extra_kwargs = {}
-    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "full", "num_crop", "factor", "mipc", "debug", "use_soft_labels", "soft_labels", "kd_temp", "selector_bs"):
+    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "teacher_arch", "full", "num_crop", "factor", "mipc", "debug", "use_soft_labels", "soft_labels", "kd_temp", "selector_bs", "select_strategy","purity_filter"):
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
