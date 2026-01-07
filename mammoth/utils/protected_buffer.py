@@ -113,3 +113,74 @@ class ProtectedBuffer(Buffer):
                     self.sample_selection_fn.update(index, sample_selection_scores[i])
                 if true_labels is not None:
                     self.true_labels[index] = true_labels[i].to(self.device)
+
+    def _filled_count(self) -> int:
+        if not hasattr(self, "examples"):
+            return 0
+        return int(min(self.num_seen_examples, self.examples.shape[0]))
+
+    def _safe_choice(self, indices: np.ndarray, size: int) -> np.ndarray:
+        if size <= 0 or indices.size == 0:
+            return np.array([], dtype=np.int64)
+        size = int(min(size, indices.size))
+        return np.random.choice(indices, size=size, replace=False)
+
+    def get_data_protected(
+        self,
+        size: int,
+        transform: nn.Module = None,
+        return_index: bool = False,
+        device=None,
+        return_not_aug: bool = False,
+        not_aug_transform: nn.Module = None,
+    ):
+        """
+        Sample only from the filled protected prefix [0, _protected_filled).
+        Returns None if no protected samples are available.
+        """
+        if not hasattr(self, "examples") or self._protected_filled <= 0:
+            return None
+        choice = self._safe_choice(np.arange(self._protected_filled), size)
+        if choice.size == 0:
+            return None
+        return super().get_data(
+            size=int(choice.size),
+            transform=transform,
+            return_index=return_index,
+            device=device,
+            return_not_aug=return_not_aug,
+            not_aug_transform=not_aug_transform,
+            force_indexes=choice,
+        )
+
+    def get_data_unprotected(
+        self,
+        size: int,
+        transform: nn.Module = None,
+        return_index: bool = False,
+        device=None,
+        return_not_aug: bool = False,
+        not_aug_transform: nn.Module = None,
+    ):
+        """
+        Sample only from the filled unprotected region [protected_size, filled_count).
+        Returns None if no unprotected samples are available.
+        """
+        if not hasattr(self, "examples"):
+            return None
+        filled = self._filled_count()
+        start = int(min(self.protected_size, filled))
+        if filled <= start:
+            return None
+        choice = self._safe_choice(np.arange(start, filled), size)
+        if choice.size == 0:
+            return None
+        return super().get_data(
+            size=int(choice.size),
+            transform=transform,
+            return_index=return_index,
+            device=device,
+            return_not_aug=return_not_aug,
+            not_aug_transform=not_aug_transform,
+            force_indexes=choice,
+        )

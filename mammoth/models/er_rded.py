@@ -3,30 +3,54 @@ import os
 import sys
 from typing import Any, Dict, Optional, List
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+RDED_DIR = os.path.join(PROJECT_ROOT, "RDED")
+for extra in (PROJECT_ROOT, RDED_DIR):
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+
 from .er import Er
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
-try:
-    from RDED.validation.utils_lib import mix_aug as rded_mix_aug, ShufflePatches
-except Exception:
-    from validation.utils_lib import mix_aug as rded_mix_aug, ShufflePatches
-try:
-    from RDED.synthesize.utils_lib import load_model as rded_load_model
-except Exception:
-    from synthesize.utils_lib import load_model as rded_load_model
+from validation.utils import ShufflePatches
+from synthesize.utils import load_model as rded_load_model
 from argparse import Namespace
 import torchvision.models as tv_models
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-
 from cl_utils.rded_adapter import RDEDDistiller
+
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class _DatasetNormToImageNetNorm(nn.Module):
+    """
+    Converts inputs normalized with dataset (mean/std) into ImageNet-normalized space.
+    This is used to keep Mammoth loaders (e.g., CIFAR mean/std) compatible with
+    the official RDED teacher checkpoints (trained with ImageNet normalization).
+    """
+
+    def __init__(self, src_mean, src_std):
+        super().__init__()
+        self.register_buffer("src_mean", torch.tensor(src_mean, dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer("src_std", torch.tensor(src_std, dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer("dst_mean", torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer("dst_std", torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() != 4 or x.size(1) != 3:
+            return x
+        if not x.dtype.is_floating_point:
+            x = x.float()
+        x_raw = x * self.src_std + self.src_mean
+        return (x_raw - self.dst_mean) / self.dst_std
 
 
 class ErRDED(Er):
@@ -46,6 +70,11 @@ class ErRDED(Er):
         g.add_argument("--rded_seed", type=int, default=1)
         g.add_argument("--rded_gather_bs", type=int, default=256)
         g.add_argument("--rded_gather_workers", type=int, default=0)
+        g.add_argument("--rded_factor", type=int, default=2, help="RDED mix grid factor (affects distillation + replay aug).")
+        g.add_argument("--rded_num_crop", type=int, default=5, help="RDED multi-crop count during distillation.")
+        g.add_argument("--rded_mipc", type=int, default=600, help="RDED candidates-per-class (mipc) during distillation.")
+        g.add_argument("--rded_input_size", type=int, default=32, help="Input size used by RDED (e.g., 32 for CIFAR).")
+        g.add_argument("--rded_arch_name", type=str, default=None, help="(Legacy) Teacher arch for RDED distillation (e.g., resnet18_modified).")
         g.add_argument("--teacher_ckpt", type=str, default=None)
         g.add_argument("--rded_identity", action="store_true")
         g.add_argument("--rded_debug", action="store_true")
@@ -57,6 +86,11 @@ class ErRDED(Er):
         g.add_argument("--kd_cutmix", type=float, default=1.0, help="Cutmix alpha.")
         g.add_argument("--kd_loss_weight", type=float, default=1.0, help="Weight for KD loss when combining with CE.")
         g.add_argument("--kd_shuffle_patches", type=int, default=0, help="If >0, apply ShufflePatches with this factor before mix_aug.")
+        g.add_argument("--rded_store_raw_replay", type=int, default=0, help="If 1, also store raw stream samples in the (unprotected) buffer.")
+        g.add_argument("--rded_replay_steps", type=int, default=1, help="Number of KD minibatches on protected (distilled) replay per observe() step.")
+        g.add_argument("--rded_replay_bs", type=int, default=0, help="Batch size for KD replay; 0 uses minibatch_size.")
+        g.add_argument("--rded_teacher_arch", type=str, default=None, help="Teacher arch to use for KD if --teacher_ckpt is not provided (e.g., resnet18_modified).")
+        g.add_argument("--rded_teacher_dataset", type=str, default="cifar100", help="Dataset key for teacher loader (e.g., cifar100, cifar10, tinyimagenet).")
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
@@ -94,6 +128,22 @@ class ErRDED(Er):
         self._kd_loss_weight = float(getattr(args, "kd_loss_weight", 1.0))
         self._kd_criterion = nn.KLDivLoss(reduction="batchmean")
         self._teacher_model: Optional[nn.Module] = None
+        self._store_raw_replay = bool(int(getattr(args, "rded_store_raw_replay", 0)))
+        self._rded_replay_steps = int(getattr(args, "rded_replay_steps", 1))
+        self._rded_replay_bs = int(getattr(args, "rded_replay_bs", 0)) or int(getattr(args, "minibatch_size", 0) or 0)
+        self._teacher_arch = getattr(args, "rded_teacher_arch", None)
+        self._teacher_dataset = str(getattr(args, "rded_teacher_dataset", "cifar100"))
+
+        # If KD is enabled, normalize inputs into ImageNet space to match official RDED teachers.
+        self._rded_input_bridge: Optional[_DatasetNormToImageNetNorm] = None
+        self._rded_src_mean = None
+        self._rded_src_std = None
+        if self._kd_enabled:
+            src_mean, src_std = self._infer_dataset_norm_stats()
+            if src_mean is not None and src_std is not None and not self._is_imagenet_stats(src_mean, src_std):
+                self._rded_src_mean, self._rded_src_std = tuple(src_mean), tuple(src_std)
+                self._rded_input_bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std)
+                self.net = nn.Sequential(self._rded_input_bridge, self.net)
 
         cfg: Dict[str, Any] = dict(
             iters=int(args.rded_iters),
@@ -102,9 +152,16 @@ class ErRDED(Er):
             seed=int(args.rded_seed),
             gather_bs=int(args.rded_gather_bs),
             gather_workers=int(args.rded_gather_workers),
+            factor=int(getattr(args, "rded_factor", 2)),
+            num_crop=int(getattr(args, "rded_num_crop", 5)),
+            mipc=int(getattr(args, "rded_mipc", 600)),
+            input_size=int(getattr(args, "rded_input_size", 32)),
             identity=bool(getattr(args, "rded_identity", False)),
             debug=bool(getattr(args, "rded_debug", False)),
         )
+        distill_teacher_arch = getattr(args, "rded_arch_name", None) or getattr(args, "rded_teacher_arch", None)
+        if distill_teacher_arch:
+            cfg["teacher_arch"] = str(distill_teacher_arch)
         teacher_ckpt = getattr(args, "teacher_ckpt", None)
         if teacher_ckpt:
             cfg["teacher_ckpt"] = teacher_ckpt
@@ -195,6 +252,62 @@ class ErRDED(Er):
             return torch.device(self.device)
         return next(self.net.parameters()).device
 
+    @staticmethod
+    def _is_imagenet_stats(mean, std) -> bool:
+        try:
+            m = tuple(float(x) for x in mean)
+            s = tuple(float(x) for x in std)
+        except Exception:
+            return False
+        if len(m) != 3 or len(s) != 3:
+            return False
+        return all(abs(a - b) < 1e-6 for a, b in zip(m, _IMAGENET_MEAN)) and all(abs(a - b) < 1e-6 for a, b in zip(s, _IMAGENET_STD))
+
+    def _infer_dataset_norm_stats(self):
+        ds = getattr(self, "dataset", None)
+        if ds is None:
+            return None, None
+        mean = getattr(ds, "MEAN", None)
+        std = getattr(ds, "STD", None)
+        if mean is not None and std is not None:
+            return mean, std
+        try:
+            norm = ds.get_normalization_transform()
+            mean = getattr(norm, "mean", None)
+            std = getattr(norm, "std", None)
+            if mean is not None and std is not None:
+                return mean, std
+        except Exception:
+            pass
+        return None, None
+
+    def _build_teacher_from_rded(self, device: torch.device) -> Optional[nn.Module]:
+        if rded_load_model is None:
+            return None
+        dataset_key = (self._teacher_dataset or "cifar100").lower()
+        arch = self._teacher_arch
+        if not arch:
+            arch = "resnet18_modified" if "cifar" in dataset_key or dataset_key == "tinyimagenet" else "resnet18"
+
+        dataset_nclass = {
+            "cifar10": 10,
+            "cifar100": 100,
+            "tinyimagenet": 200,
+            "imagenet-10": 10,
+            "imagenet-nette": 10,
+            "imagenet-woof": 10,
+            "imagenet-100": 100,
+            "imagenet-1k": 1000,
+        }
+        nclass = int(dataset_nclass.get(dataset_key, 100))
+        classes = list(range(nclass))
+        teacher = rded_load_model(model_name=arch, dataset=dataset_key, pretrained=True, classes=classes)
+        teacher.to(device)
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad = False
+        return self._wrap_teacher_for_rded_input(teacher)
+
     def _build_teacher_from_ckpt(self, device: torch.device) -> Optional[nn.Module]:
         ckpt_path = getattr(self.args, "teacher_ckpt", None)
         if not ckpt_path:
@@ -226,11 +339,21 @@ class ErRDED(Er):
         teacher.eval()
         for p in teacher.parameters():
             p.requires_grad = False
-        return teacher
+        return self._wrap_teacher_for_rded_input(teacher)
+
+    def _wrap_teacher_for_rded_input(self, teacher: nn.Module) -> nn.Module:
+        if self._rded_src_mean is None or self._rded_src_std is None:
+            return teacher
+        bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std).to(next(teacher.parameters()).device)
+        wrapped = nn.Sequential(bridge, teacher)
+        for p in wrapped.parameters():
+            p.requires_grad = False
+        wrapped.eval()
+        return wrapped
 
     def _get_teacher_model(self, device: torch.device) -> Optional[nn.Module]:
         if self._teacher_model is None:
-            self._teacher_model = self._build_teacher_from_ckpt(device)
+            self._teacher_model = self._build_teacher_from_ckpt(device) or self._build_teacher_from_rded(device)
         else:
             # ensure device is synced in case trainer moves devices
             cur_dev = next(self._teacher_model.parameters()).device
@@ -238,9 +361,14 @@ class ErRDED(Er):
                 self._teacher_model = self._teacher_model.to(device)
         return self._teacher_model
 
-    def _compute_kd_loss(self, mix_inputs: torch.Tensor, temperature: float) -> Optional[torch.Tensor]:
+    def _compute_kd_loss(
+        self,
+        mix_inputs: torch.Tensor,
+        temperature: float,
+        teacher: Optional[nn.Module] = None,
+    ) -> Optional[torch.Tensor]:
         device = mix_inputs.device
-        teacher = self._get_teacher_model(device)
+        teacher = teacher or self._get_teacher_model(device)
         if teacher is None:
             if self._rded_debug:
                 print("[ErRDED-DEBUG] KD enabled but no teacher model available; skipping KD step.")
@@ -392,42 +520,97 @@ class ErRDED(Er):
         real_inputs, real_labels = inputs, labels
         real_batch_size = real_inputs.shape[0]
 
-        self.opt.zero_grad()
-
-        buf_inputs = buf_labels = None
-        if not self.buffer.is_empty():
-            buf_inputs, buf_labels = self.buffer.get_data(
-                self.args.minibatch_size, transform=self.transform, device=device
-            )
-
-        if buf_inputs is not None:
-            train_inputs = torch.cat((real_inputs, buf_inputs), dim=0)
-            train_labels = torch.cat((real_labels, buf_labels), dim=0)
-        else:
-            train_inputs, train_labels = real_inputs, real_labels
-
-        outputs = self.net(train_inputs)
-        ce_loss = self.loss(outputs, train_labels)
-
-        kd_loss = None
-        if self._kd_enabled:
-            kd_source_inputs = buf_inputs if (self._kd_on_replay_only and buf_inputs is not None and buf_inputs.numel() > 0) else train_inputs
-            if kd_source_inputs is not None and kd_source_inputs.numel() > 0:
-                mix_inputs = kd_source_inputs
-                if self._kd_shuffle is not None:
-                    mix_inputs = self._kd_shuffle(mix_inputs)
-                mix_inputs, _, _, _ = rded_mix_aug(mix_inputs, self._kd_mix_cfg, device=kd_source_inputs.device)
-                if self._rded_debug:
-                    print(f"[ErRDED-DEBUG] KD mix: source_shape={tuple(kd_source_inputs.shape)} mixed_shape={tuple(mix_inputs.shape)} mix_type={self._kd_mix_cfg.mix_type} temp={self._kd_temperature}")
-                kd_loss = self._compute_kd_loss(mix_inputs, self._kd_temperature)
-
-        total_loss = ce_loss
-        if kd_loss is not None:
-            total_loss = total_loss + self._kd_loss_weight * kd_loss
-
-        total_loss.backward()
+        # ----
+        # (1) Stream step: standard CE on current batch (always)
+        # ----
+        self.opt.zero_grad(set_to_none=True)
+        outputs_real = self.net(real_inputs)
+        ce_loss = self.loss(outputs_real, real_labels)
+        ce_loss.backward()
         self.opt.step()
 
-        self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
+        # ----
+        # (2) Replay step(s): RDED-style KD on protected (distilled) replay only
+        #     Done as additional optimizer steps to emulate "multiple epochs" on distilled memory.
+        # ----
+        kd_loss_mean = None
+        if self._kd_enabled and hasattr(self.buffer, "get_data_protected") and not self.buffer.is_empty():
+            teacher = self._get_teacher_model(device)
+            if teacher is not None and int(self._rded_replay_steps) > 0:
+                steps = int(self._rded_replay_steps)
+                bs = int(self._rded_replay_bs) if int(self._rded_replay_bs) > 0 else int(self.args.minibatch_size)
+                kd_losses: List[torch.Tensor] = []
+                for _ in range(steps):
+                    pin_batch = self.buffer.get_data_protected(bs, transform=self.transform, device=device)
+                    if pin_batch is None:
+                        break
+                    mix_inputs = pin_batch[0]
+                    if self._kd_shuffle is not None:
+                        mix_inputs = self._kd_shuffle(mix_inputs)
+                    mix_inputs = self._mix_aug(mix_inputs)
 
-        return float(total_loss.item())
+                    self.opt.zero_grad(set_to_none=True)
+                    kd_step = self._compute_kd_loss(mix_inputs, self._kd_temperature, teacher=teacher)
+                    if kd_step is None:
+                        break
+                    (self._kd_loss_weight * kd_step).backward()
+                    self.opt.step()
+                    kd_losses.append(kd_step.detach())
+
+                if kd_losses:
+                    kd_loss_mean = torch.stack(kd_losses).mean()
+
+        if self._store_raw_replay:
+            self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
+
+        loss_out = ce_loss.detach()
+        if kd_loss_mean is not None:
+            loss_out = loss_out + float(self._kd_loss_weight) * kd_loss_mean
+        return float(loss_out.item())
+
+    def _mix_aug(self, images: torch.Tensor) -> torch.Tensor:
+        """
+        Device-safe implementation of RDED-style mix augmentation (mixup/cutmix/none).
+        Expects `images` to already be on the target device.
+        """
+        mix_type = getattr(self._kd_mix_cfg, "mix_type", None)
+        if mix_type is None or mix_type == "none":
+            return images
+
+        if mix_type == "mixup":
+            alpha = float(getattr(self._kd_mix_cfg, "mixup", 0.0))
+            if alpha <= 0:
+                return images
+            lam = float(np.random.beta(alpha, alpha))
+            index = torch.randperm(images.size(0), device=images.device)
+            return lam * images + (1.0 - lam) * images[index]
+
+        if mix_type == "cutmix":
+            alpha = float(getattr(self._kd_mix_cfg, "cutmix", 0.0))
+            if alpha <= 0:
+                return images
+            lam = float(np.random.beta(alpha, alpha))
+            index = torch.randperm(images.size(0), device=images.device)
+            bbx1, bby1, bbx2, bby2 = self._rand_bbox(images.size(), lam)
+            mixed = images.clone()
+            mixed[:, :, bbx1:bbx2, bby1:bby2] = images[index, :, bbx1:bbx2, bby1:bby2]
+            return mixed
+
+        return images
+
+    @staticmethod
+    def _rand_bbox(size, lam: float):
+        W = size[2]
+        H = size[3]
+        cut_rat = np.sqrt(1.0 - lam)
+        cut_w = int(W * cut_rat)
+        cut_h = int(H * cut_rat)
+
+        cx = np.random.randint(W)
+        cy = np.random.randint(H)
+
+        bbx1 = np.clip(cx - cut_w // 2, 0, W)
+        bby1 = np.clip(cy - cut_h // 2, 0, H)
+        bbx2 = np.clip(cx + cut_w // 2, 0, W)
+        bby2 = np.clip(cy + cut_h // 2, 0, H)
+        return bbx1, bby1, bbx2, bby2

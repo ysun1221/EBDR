@@ -1,15 +1,33 @@
-import torch.nn.functional as F
-import torch.nn as nn
-from argument import args as sys_args
+from typing import Optional
+import os
+
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 import torchvision.transforms as transforms
 import torchvision.datasets as datasets
-
 import torchvision.models as thmodels
 from torchvision.models._api import WeightsEnum
 from torch.hub import load_state_dict_from_url
+
 from synthesize.models import ConvNet
+
+
+def _resolve_device(
+    device: Optional[torch.device],
+    tensor: Optional[torch.Tensor] = None,
+    model: Optional[nn.Module] = None,
+) -> torch.device:
+    if device is not None:
+        return torch.device(device)
+    if tensor is not None:
+        return tensor.device
+    if model is not None:
+        params = [p for p in model.parameters() if p is not None]
+        if params:
+            return params[0].device
+    return torch.device("cpu")
 
 
 # use 0 to pad "other three picture"
@@ -31,23 +49,19 @@ def pad(input_tensor, target_height, target_width=None):
     return padded_tensor
 
 
-def batched_forward(model, tensor, batch_size):
+def batched_forward(model, tensor, batch_size, device: Optional[torch.device] = None):
+    device = _resolve_device(device, tensor, model)
     total_samples = tensor.size(0)
-
     all_outputs = []
-
     model.eval()
-
     with torch.no_grad():
         for i in range(0, total_samples, batch_size):
-            batch_data = tensor[i : min(i + batch_size, total_samples)]
-
+            batch_data = tensor[i : min(i + batch_size, total_samples)].to(
+                device, non_blocking=True
+            )
             output = model(batch_data)
-
             all_outputs.append(output)
-
     final_output = torch.cat(all_outputs, dim=0)
-
     return final_output
 
 
@@ -99,40 +113,49 @@ def cross_entropy(y_pre, y):
     return (-torch.log(y_pre.gather(1, y.view(-1, 1))))[:, 0]
 
 
-def selector(n, model, images, labels, size, m=5):
+def selector(
+    n,
+    model,
+    images,
+    labels,
+    size,
+    m=5,
+    device: Optional[torch.device] = None,
+    batch_size: Optional[int] = None,
+):
     with torch.no_grad():
-        # [mipc, m, 3, 224, 224]
-        images = images.cuda()
+        device = _resolve_device(device, images, model)
+        images = images.to(device, non_blocking=True)
+        if images.dim() != 5:
+            raise ValueError(
+                f"selector expects images [mipc, m, 3, H, W], got {tuple(images.shape)}"
+            )
         s = images.shape
 
-        # [mipc * m, 3, 224, 224]
         images = images.permute(1, 0, 2, 3, 4)
         images = images.reshape(s[0] * s[1], s[2], s[3], s[4])
 
-        # [mipc * m, 1]
-        labels = labels.repeat(m).cuda()
+        labels = labels.repeat(m).to(device, non_blocking=True)
 
-        # [mipc * m, n_class]
-        batch_size = s[0]  # Change it for small GPU memory
-        preds = batched_forward(model, pad(images, size).cuda(), batch_size)
+        batch_size_eff = batch_size or s[0]
+        preds = batched_forward(
+            model, pad(images, size), batch_size_eff, device=device
+        )
 
-        # [mipc * m]
         dist = cross_entropy(preds, labels)
 
-        # [m, mipc]
         dist = dist.reshape(m, s[0])
 
-        # [mipc]
         index = torch.argmin(dist, 0)
         dist = dist[index, torch.arange(s[0])]
 
-        # [mipc, 3, 224, 224]
         sa = images.shape
         images = images.reshape(m, s[0], sa[1], sa[2], sa[3])
         images = images[index, torch.arange(s[0])]
 
     indices = torch.argsort(dist, descending=False)[:n]
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return images[indices].detach()
 
 
@@ -141,9 +164,10 @@ def mix_images(input_img, out_size, factor, n):
     remained = out_size % factor
     k = 0
     mixed_images = torch.zeros(
-        (n, 3, out_size, out_size),
+        (n, input_img.shape[1], out_size, out_size),
         requires_grad=False,
-        dtype=torch.float,
+        dtype=input_img.dtype,
+        device=input_img.device,
     )
     h_loc = 0
     for i in range(factor):
@@ -152,9 +176,9 @@ def mix_images(input_img, out_size, factor, n):
         for j in range(factor):
             w_r = s + 1 if j < remained else s
             img_part = F.interpolate(
-                input_img.data[k * n : (k + 1) * n], size=(h_r, w_r)
+                input_img[k * n : (k + 1) * n], size=(h_r, w_r)
             )
-            mixed_images.data[
+            mixed_images[
                 0:n,
                 :,
                 h_loc : h_loc + h_r,
@@ -167,6 +191,15 @@ def mix_images(input_img, out_size, factor, n):
 
 
 def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classes=[]):
+    def _apply_cifar_stem(model):
+        if hasattr(model, "conv1"):
+            model.conv1 = nn.Conv2d(
+                3, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False
+            )
+        if hasattr(model, "maxpool"):
+            model.maxpool = nn.Identity()
+        return model
+
     def get_model(model_name="resnet18"):
         if "conv" in model_name:
             if dataset in ["cifar10", "cifar100"]:
@@ -192,18 +225,14 @@ def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classe
             )
         elif model_name == "resnet18_modified":
             model = thmodels.__dict__["resnet18"](pretrained=False)
-            model.conv1 = nn.Conv2d(
-                3, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False
-            )
-            model.maxpool = nn.Identity()
+            model = _apply_cifar_stem(model)
         elif model_name == "resnet101_modified":
             model = thmodels.__dict__["resnet101"](pretrained=False)
-            model.conv1 = nn.Conv2d(
-                3, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False
-            )
-            model.maxpool = nn.Identity()
+            model = _apply_cifar_stem(model)
         else:
             model = thmodels.__dict__[model_name](pretrained=False)
+            if dataset in ["cifar10", "cifar100"] and model_name.startswith("resnet"):
+                model = _apply_cifar_stem(model)
 
         return model
 
@@ -216,12 +245,22 @@ def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classe
                     or name == model_named_parameters[-2]
                 ):
                     x.data = x[classes]
-        except:
+        except Exception:
             print("ERROR in changing the number of classes.")
 
         return model
 
-    # "imagenet-100" "imagenet-10" "imagenet-first" "imagenet-nette" "imagenet-woof"
+    def _load_checkpoint(path: str) -> dict:
+        ckpt = torch.load(path, map_location="cpu")
+        if isinstance(ckpt, dict):
+            if "model" in ckpt:
+                return ckpt["model"]
+            if "model_state" in ckpt:
+                return ckpt["model_state"]
+            if all(isinstance(v, torch.Tensor) for v in ckpt.values()):
+                return ckpt
+        return ckpt
+
     model = get_model(model_name)
     model = pruning_classifier(model, classes)
     if pretrained:
@@ -234,22 +273,27 @@ def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classe
             "cifar10",
             "cifar100",
         ]:
-            checkpoint = torch.load(
-                f"./data/pretrain_models/{dataset}_{model_name}.pth", map_location="cpu"
-            )
-            model.load_state_dict(checkpoint["model"])
+            ckpt_candidates = [
+                f"./data/pretrain_models/{dataset}_{model_name}.pth",
+                f"./teacher_checkpoints/{dataset}_{model_name}.pth",
+                f"./teachers_convnet/{dataset}_{model_name}.pth",
+            ]
+            ckpt_path = next((p for p in ckpt_candidates if os.path.exists(p)), None)
+            if ckpt_path is None:
+                raise FileNotFoundError(
+                    f"No teacher checkpoint found for {dataset}/{model_name}. "
+                    f"Looked in: {ckpt_candidates}"
+                )
+            print(f"[RDED-UTILS] loading checkpoint: {ckpt_path}")
+            state_dict = _load_checkpoint(ckpt_path)
+            model.load_state_dict(state_dict)
         elif dataset in ["imagenet-1k"]:
             if model_name == "efficientNet-b0":
-                # Specifically, for loading the pre-trained EfficientNet model, the following modifications are made
-                from torchvision.models._api import WeightsEnum
-                from torch.hub import load_state_dict_from_url
-
                 def get_state_dict(self, *args, **kwargs):
                     kwargs.pop("check_hash")
                     return load_state_dict_from_url(self.url, *args, **kwargs)
 
                 WeightsEnum.get_state_dict = get_state_dict
-
             model = thmodels.__dict__[model_name](pretrained=True)
 
     return model

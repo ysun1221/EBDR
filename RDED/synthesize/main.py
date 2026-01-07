@@ -44,8 +44,9 @@ def init_images(args, model=None):
         num_workers=args.workers,
         pin_memory=False,
     )
-
+    print("[init_images] about to call selector()", flush=True)
     for c, (images, labels) in enumerate(tqdm(train_loader)):
+
         images = selector(
             args.ipc * args.factor**2,
             model,

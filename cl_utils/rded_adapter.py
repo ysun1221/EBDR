@@ -36,7 +36,9 @@ class RDEDDistiller:
     # returns tensordataset(images, labels) on cpu, contiguous, ready for replay buffer
     def distill(self, dataset, per_class, device: Optional[str]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
         x, y = self._gather(dataset, device)
+        print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
 
         if bool(self.cfg.get("debug", False)):
             print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")
@@ -70,8 +72,8 @@ class RDEDDistiller:
                 print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
             print(f"[RDED-ADAPTER] per_class={per_class}, "
-                  f"x.shape={getattr(x, 'shape', None)}, "
-                  f"y_unique={torch.unique(y)}")
+                    f"x.shape={getattr(x, 'shape', None)}, "
+                    f"y_unique={torch.unique(y)}")
 
             x_s, y_s = self._run_via_subprocess(x, y, per_class, device)
 
@@ -227,6 +229,7 @@ class RDEDDistiller:
                 "use_soft_labels",
                 "kd_temp",
                 "selector_bs",
+                "arch_name",
             ):
                 if opt_key in self.cfg:
                     cfg_min[opt_key] = self.cfg[opt_key]
@@ -234,6 +237,7 @@ class RDEDDistiller:
 
             cfg_json = (td / "cfg.json")
             cfg_json.write_text(json.dumps(cfg_min))
+            print(f"[RDED-ADAPTER] subprocess cfg_json={cfg_json} cfg_keys={sorted(cfg_min.keys())}")
 
             # commands
             cmd = [
@@ -247,6 +251,7 @@ class RDEDDistiller:
                 "--out-y", str(out_y),
                 "--rded-root", str(self.rded_root),
             ]
+            print(f"[RDED-ADAPTER] subprocess cmd={' '.join(cmd)}")
 
             env = os.environ.copy()
             env["RDED_ROOT"] = str(self.rded_root)
@@ -353,6 +358,14 @@ class RDEDDistiller:
             extra = {}
             for k in (
                 "teacher_ckpt",
+                "arch_name",
+                "model_name",
+                "teacher_arch",
+                "dataset_name",
+                "dataset",
+                "subset",
+                "nclass",
+                "input_size",
                 "debug",
                 "full",
                 "factor",

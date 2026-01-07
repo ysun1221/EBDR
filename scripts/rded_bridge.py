@@ -41,6 +41,7 @@ def main():
     cfg_path = Path(args.cfg_json)
     cfg = json.loads(cfg_path.read_text())
     seed = int(cfg.get("seed", 1))
+    debug = True
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -55,15 +56,63 @@ def main():
     try:
         try:
             from RDED.synthesize.api import distill_dataset
-            import inspect
-            print(inspect.signature(distill_dataset))
+            if debug:
+                import inspect
+                print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
         except Exception:
             from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
+            if debug:
+                import inspect
+                print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
     finally:
         sys.argv = old_argv
 
+    if debug:
+        x_cpu = x.detach().cpu()
+        y_cpu = y.detach().cpu()
+        uniq, cnt = torch.unique(y_cpu, return_counts=True)
+        print(
+            "[RDED-bridge] inputs:",
+            "x.shape=", tuple(x_cpu.shape),
+            "x.dtype=", x_cpu.dtype,
+            "x.min/max=", (float(x_cpu.min()), float(x_cpu.max())),
+            "y.shape=", tuple(y_cpu.shape),
+            "y.dtype=", y_cpu.dtype,
+            "y.min/max=", (int(y_cpu.min()), int(y_cpu.max())),
+            "n_classes=", len(uniq),
+        )
+        if len(uniq) > 0:
+            head = list(zip(uniq.tolist(), cnt.tolist()))[:10]
+            print("[RDED-bridge] class counts (first 10):", head)
+        print("[RDED-bridge] per_class:", int(args.per_class))
+        print("[RDED-bridge] cfg keys:", sorted(cfg.keys()))
+
     extra_kwargs = {}
-    for key in ("iters", "lr", "augment", "seed", "teacher_ckpt", "teacher_arch", "full", "num_crop", "factor", "mipc", "debug", "use_soft_labels", "soft_labels", "kd_temp", "selector_bs", "select_strategy","purity_filter"):
+    for key in (
+        "iters",
+        "lr",
+        "augment",
+        "seed",
+        "full",
+        "num_crop",
+        "factor",
+        "mipc",
+        "input_size",
+        "debug",
+        "use_soft_labels",
+        "soft_labels",
+        "kd_temp",
+        "selector_bs",
+        "select_strategy",
+        "purity_filter",
+        "dataset_name",
+        "dataset",
+        "subset",
+        "nclass",
+        "arch_name",
+        "model_name",
+        "teacher_arch",
+    ):
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
@@ -81,6 +130,24 @@ def main():
         )
     finally:
         sys.argv = old_argv
+
+    if debug:
+        xs_cpu = x_s.detach().cpu()
+        ys_cpu = y_s.detach().cpu()
+        uniq_s, cnt_s = torch.unique(ys_cpu, return_counts=True)
+        print(
+            "[RDED-bridge] outputs:",
+            "x_s.shape=", tuple(xs_cpu.shape),
+            "x_s.dtype=", xs_cpu.dtype,
+            "x_s.min/max=", (float(xs_cpu.min()), float(xs_cpu.max())),
+            "y_s.shape=", tuple(ys_cpu.shape),
+            "y_s.dtype=", ys_cpu.dtype,
+            "y_s.min/max=", (int(ys_cpu.min()), int(ys_cpu.max())),
+            "n_classes=", len(uniq_s),
+        )
+        if len(uniq_s) > 0:
+            head = list(zip(uniq_s.tolist(), cnt_s.tolist()))[:10]
+            print("[RDED-bridge] out class counts (first 10):", head)
 
     torch.save(x_s, args.out_x)
     torch.save(y_s, args.out_y)
