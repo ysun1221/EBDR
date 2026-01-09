@@ -93,6 +93,7 @@ def main():
         "lr",
         "augment",
         "seed",
+        "teacher_ckpt",
         "full",
         "num_crop",
         "factor",

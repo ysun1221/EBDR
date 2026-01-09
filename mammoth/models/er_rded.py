@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms as tv_transforms
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RDED_DIR = os.path.join(PROJECT_ROOT, "RDED")
@@ -18,6 +19,7 @@ for extra in (PROJECT_ROOT, RDED_DIR):
 from .er import Er
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
+from utils.augmentations import apply_transform
 from validation.utils import ShufflePatches
 from synthesize.utils import load_model as rded_load_model
 from argparse import Namespace
@@ -28,6 +30,25 @@ from cl_utils.rded_adapter import RDEDDistiller
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+
+# Permutation to align RDED TinyImageNet teacher logits (ordered by RDED
+# wnids list in RDED/prepare/tinyimagenet.md) to Mammoth seq-tinyimg
+# class index order (CLASS_NAMES in mammoth/datasets/seq_tinyimagenet.py).
+# Generated from that wnid list and the ImageNet class index mapping.
+_TINYIMG_RDED_TO_MAMMOTH = [
+    32, 139, 171, 142, 187, 2, 68, 195, 193, 131, 127, 28, 98, 44, 35, 145, 191,
+    47, 168, 126, 125, 118, 0, 192, 109, 198, 92, 53, 179, 122, 151, 85, 56, 15,
+    196, 22, 152, 46, 63, 27, 181, 21, 45, 9, 58, 135, 188, 149, 41, 137, 73, 42,
+    103, 178, 141, 1, 197, 55, 128, 105, 194, 113, 163, 59, 121, 67, 30, 11, 12,
+    81, 87, 160, 76, 52, 60, 164, 36, 120, 26, 165, 84, 123, 150, 106, 83, 97, 104,
+    38, 96, 19, 133, 110, 138, 71, 13, 174, 136, 144, 130, 82, 16, 48, 33, 95, 169,
+    43, 86, 185, 111, 173, 89, 148, 156, 37, 116, 20, 23, 153, 172, 157, 49, 180,
+    167, 90, 79, 7, 175, 129, 143, 147, 154, 31, 140, 66, 62, 25, 158, 155, 114,
+    162, 102, 8, 74, 177, 161, 65, 93, 70, 146, 186, 101, 18, 166, 99, 100, 78, 77,
+    94, 51, 54, 4, 10, 159, 107, 14, 17, 91, 182, 170, 119, 189, 88, 112, 176, 6,
+    50, 132, 5, 134, 69, 39, 40, 24, 3, 34, 61, 124, 72, 184, 64, 80, 117, 190,
+    108, 29, 199, 115, 75, 183, 57
+]
 
 
 class _DatasetNormToImageNetNorm(nn.Module):
@@ -53,6 +74,21 @@ class _DatasetNormToImageNetNorm(nn.Module):
         return (x_raw - self.dst_mean) / self.dst_std
 
 
+class _LogitPermute(nn.Module):
+    """
+    Reorders class dimension of logits according to a provided permutation.
+    """
+
+    def __init__(self, perm: torch.Tensor):
+        super().__init__()
+        self.register_buffer("perm", perm.view(-1).long())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() >= 2 and x.size(1) == self.perm.numel():
+            return x[:, self.perm, ...]
+        return x
+
+
 class ErRDED(Er):
     NAME = "er_rded"
 
@@ -74,6 +110,7 @@ class ErRDED(Er):
         g.add_argument("--rded_num_crop", type=int, default=5, help="RDED multi-crop count during distillation.")
         g.add_argument("--rded_mipc", type=int, default=600, help="RDED candidates-per-class (mipc) during distillation.")
         g.add_argument("--rded_input_size", type=int, default=32, help="Input size used by RDED (e.g., 32 for CIFAR).")
+        g.add_argument("--rded_max_scale_crops", type=float, default=1.0, help="Max scale for RDED replay RandomResizedCrop.")
         g.add_argument("--rded_arch_name", type=str, default=None, help="(Legacy) Teacher arch for RDED distillation (e.g., resnet18_modified).")
         g.add_argument("--teacher_ckpt", type=str, default=None)
         g.add_argument("--rded_identity", action="store_true")
@@ -133,11 +170,18 @@ class ErRDED(Er):
         self._rded_replay_bs = int(getattr(args, "rded_replay_bs", 0)) or int(getattr(args, "minibatch_size", 0) or 0)
         self._teacher_arch = getattr(args, "rded_teacher_arch", None)
         self._teacher_dataset = str(getattr(args, "rded_teacher_dataset", "cifar100"))
+        self._rded_factor = int(getattr(args, "rded_factor", 2))
+        self._rded_input_size = int(getattr(args, "rded_input_size", 32))
+        self._rded_max_scale_crops = float(getattr(args, "rded_max_scale_crops", 1.0))
+        self._rded_replay_transform = self._build_rded_replay_transform()
 
         # If KD is enabled, normalize inputs into ImageNet space to match official RDED teachers.
         self._rded_input_bridge: Optional[_DatasetNormToImageNetNorm] = None
         self._rded_src_mean = None
         self._rded_src_std = None
+        self._tinyimg_perm = None
+        if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
+            self._tinyimg_perm = torch.tensor(_TINYIMG_RDED_TO_MAMMOTH, dtype=torch.long)
         if self._kd_enabled:
             src_mean, src_std = self._infer_dataset_norm_stats()
             if src_mean is not None and src_std is not None and not self._is_imagenet_stats(src_mean, src_std):
@@ -158,6 +202,7 @@ class ErRDED(Er):
             input_size=int(getattr(args, "rded_input_size", 32)),
             identity=bool(getattr(args, "rded_identity", False)),
             debug=bool(getattr(args, "rded_debug", False)),
+            dataset_name = str(getattr(args, "rded_teacher_dataset", "cifar100")),
         )
         distill_teacher_arch = getattr(args, "rded_arch_name", None) or getattr(args, "rded_teacher_arch", None)
         if distill_teacher_arch:
@@ -281,6 +326,29 @@ class ErRDED(Er):
             pass
         return None, None
 
+    def _build_rded_replay_transform(self) -> tv_transforms.Compose:
+        factor = max(1, int(self._rded_factor))
+        scale_min = 1.0 / float(factor)
+        scale_max = float(self._rded_max_scale_crops)
+        if scale_max < scale_min:
+            scale_max = scale_min
+
+        augment = [
+            ShufflePatches(factor),
+            tv_transforms.RandomResizedCrop(
+                size=self._rded_input_size,
+                scale=(scale_min, scale_max),
+                antialias=True,
+            ),
+            tv_transforms.RandomHorizontalFlip(),
+        ]
+
+        mean, std = self._infer_dataset_norm_stats()
+        if mean is not None and std is not None:
+            augment.append(tv_transforms.Normalize(mean, std))
+
+        return tv_transforms.Compose(augment)
+
     def _build_teacher_from_rded(self, device: torch.device) -> Optional[nn.Module]:
         if rded_load_model is None:
             return None
@@ -342,10 +410,26 @@ class ErRDED(Er):
         return self._wrap_teacher_for_rded_input(teacher)
 
     def _wrap_teacher_for_rded_input(self, teacher: nn.Module) -> nn.Module:
-        if self._rded_src_mean is None or self._rded_src_std is None:
-            return teacher
-        bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std).to(next(teacher.parameters()).device)
-        wrapped = nn.Sequential(bridge, teacher)
+        modules = []
+        if self._rded_src_mean is not None and self._rded_src_std is not None:
+            bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std).to(
+                next(teacher.parameters()).device
+            )
+            modules.append(bridge)
+        modules.append(teacher)
+        if self._tinyimg_perm is not None:
+            n_out = None
+            if hasattr(teacher, "fc") and getattr(teacher.fc, "out_features", None) is not None:
+                n_out = int(teacher.fc.out_features)
+            elif hasattr(teacher, "classifier") and getattr(teacher.classifier, "out_features", None) is not None:
+                n_out = int(teacher.classifier.out_features)
+            # Only append permuter if dimensions line up.
+            if n_out is None or n_out == self._tinyimg_perm.numel():
+                modules.append(_LogitPermute(self._tinyimg_perm.to(next(teacher.parameters()).device)))
+        if len(modules) == 1:
+            wrapped = teacher
+        else:
+            wrapped = nn.Sequential(*modules)
         for p in wrapped.parameters():
             p.requires_grad = False
         wrapped.eval()
@@ -375,6 +459,27 @@ class ErRDED(Er):
             return None
 
         with torch.no_grad():
+            if self._rded_debug:
+                mi = mix_inputs.detach()
+                if not mi.dtype.is_floating_point:
+                    mi = mi.float()
+                try:
+                    mi_min = float(mi.min())
+                    mi_max = float(mi.max())
+                    mi_mean = float(mi.mean())
+                    mi_std = float(mi.std(unbiased=False))
+                except Exception:
+                    mi_min = mi_max = mi_mean = mi_std = float("nan")
+                print(
+                    "[ErRDED-DEBUG] KD teacher inputs:",
+                    f"shape={tuple(mix_inputs.shape)}",
+                    f"dtype={mix_inputs.dtype}",
+                    f"device={mix_inputs.device}",
+                    f"min={mi_min:.5f}",
+                    f"max={mi_max:.5f}",
+                    f"mean={mi_mean:.5f}",
+                    f"std={mi_std:.5f}",
+                )
             soft_mix_label = F.softmax(teacher(mix_inputs) / temperature, dim=1)
 
         student_logits = self.net(mix_inputs)
@@ -534,28 +639,68 @@ class ErRDED(Er):
         #     Done as additional optimizer steps to emulate "multiple epochs" on distilled memory.
         # ----
         kd_loss_mean = None
-        if self._kd_enabled and hasattr(self.buffer, "get_data_protected") and not self.buffer.is_empty():
+        if self._kd_enabled and hasattr(self.buffer, "get_data_by_index") and not self.buffer.is_empty():
             teacher = self._get_teacher_model(device)
             if teacher is not None and int(self._rded_replay_steps) > 0:
                 steps = int(self._rded_replay_steps)
                 bs = int(self._rded_replay_bs) if int(self._rded_replay_bs) > 0 else int(self.args.minibatch_size)
                 kd_losses: List[torch.Tensor] = []
-                for _ in range(steps):
-                    pin_batch = self.buffer.get_data_protected(bs, transform=self.transform, device=device)
-                    if pin_batch is None:
-                        break
-                    mix_inputs = pin_batch[0]
-                    if self._kd_shuffle is not None:
-                        mix_inputs = self._kd_shuffle(mix_inputs)
-                    mix_inputs = self._mix_aug(mix_inputs)
+                teacher_probe_done = False
+                prot_filled = min(getattr(self.buffer, "_protected_filled", 0), getattr(self.buffer, "protected_size", 0))
+                if prot_filled > 0:
+                    bs = max(1, int(bs))
+                    idx_all = torch.arange(prot_filled)
+                    for _ in range(steps):
+                        if prot_filled > 1:
+                            idx_pass = idx_all[torch.randperm(prot_filled)]
+                        else:
+                            idx_pass = idx_all
+                        for start in range(0, prot_filled, bs):
+                            idx = idx_pass[start:start + bs]
+                            if idx.numel() == 0:
+                                continue
+                            pin_batch = self.buffer.get_data_by_index(idx.tolist(), transform=None, device=device)
+                            mix_inputs = pin_batch[0]
+                            if self._rded_replay_transform is not None:
+                                mix_inputs = apply_transform(mix_inputs, transform=self._rded_replay_transform)
 
-                    self.opt.zero_grad(set_to_none=True)
-                    kd_step = self._compute_kd_loss(mix_inputs, self._kd_temperature, teacher=teacher)
-                    if kd_step is None:
-                        break
-                    (self._kd_loss_weight * kd_step).backward()
-                    self.opt.step()
-                    kd_losses.append(kd_step.detach())
+                            # Debug: check teacher label alignment on unmixed replay inputs.
+                            # This is intentionally done before mix_aug since CutMix/MixUp will
+                            # destroy hard-label correspondence.
+                            if self._rded_debug and not teacher_probe_done and len(pin_batch) >= 2:
+                                try:
+                                    probe_y = pin_batch[1].to(device)
+                                    with torch.no_grad():
+                                        probe_logits = teacher(mix_inputs)
+                                    probe_pred = probe_logits.argmax(dim=1)
+                                    probe_acc = float((probe_pred == probe_y).float().mean().item())
+                                    pred_min = int(probe_pred.min().item())
+                                    pred_max = int(probe_pred.max().item())
+                                    y_min = int(probe_y.min().item())
+                                    y_max = int(probe_y.max().item())
+                                    n_pred = int(torch.unique(probe_pred).numel())
+                                    n_y = int(torch.unique(probe_y).numel())
+                                    print(
+                                        "[ErRDED-DEBUG] KD teacher top1 vs replay labels:",
+                                        f"acc={probe_acc*100.0:.2f}%",
+                                        f"pred_min/max=({pred_min},{pred_max})",
+                                        f"y_min/max=({y_min},{y_max})",
+                                        f"uniq_pred={n_pred}",
+                                        f"uniq_y={n_y}",
+                                    )
+                                except Exception as e:
+                                    print(f"[ErRDED-DEBUG] KD teacher top1 probe failed: {e}")
+                                teacher_probe_done = True
+
+                            mix_inputs = self._mix_aug(mix_inputs)
+
+                            self.opt.zero_grad(set_to_none=True)
+                            kd_step = self._compute_kd_loss(mix_inputs, self._kd_temperature, teacher=teacher)
+                            if kd_step is None:
+                                break
+                            (self._kd_loss_weight * kd_step).backward()
+                            self.opt.step()
+                            kd_losses.append(kd_step.detach())
 
                 if kd_losses:
                     kd_loss_mean = torch.stack(kd_losses).mean()
