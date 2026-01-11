@@ -216,6 +216,8 @@ class RDEDDistiller:
                 "seed": int(self.cfg.get("seed", 1)),
                 "device": str(device),
             }
+            if "dataset_name" in self.cfg:
+                cfg_min["dataset_name"] = self.cfg.get("dataset_name")
             
             for opt_key in (
                 "teacher_ckpt",

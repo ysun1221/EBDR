@@ -31,10 +31,14 @@ from cl_utils.rded_adapter import RDEDDistiller
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
-# Permutation to align RDED TinyImageNet teacher logits (ordered by RDED
-# wnids list in RDED/prepare/tinyimagenet.md) to Mammoth seq-tinyimg
-# class index order (CLASS_NAMES in mammoth/datasets/seq_tinyimagenet.py).
-# Generated from that wnid list and the ImageNet class index mapping.
+# NOTE (TinyImageNet label spaces)
+# - Mammoth `seq-tinyimg` trains in "current label space" (after `--permute_classes` is applied).
+# - Official RDED TinyImageNet teachers are trained in a different "RDED label space" defined by
+#   `RDED/prepare/tinyimagenet.md` (folder/index order).
+#
+# A brittle hard-coded permutation between the two spaces caused label mismatches for some setups.
+# We keep the legacy list below (for reference), but the implementation below uses an adaptive
+# per-class mapping inferred from the teacher predictions on real samples (per task).
 _TINYIMG_RDED_TO_MAMMOTH = [
     32, 139, 171, 142, 187, 2, 68, 195, 193, 131, 127, 28, 98, 44, 35, 145, 191,
     47, 168, 126, 125, 118, 0, 192, 109, 198, 92, 53, 179, 122, 151, 85, 56, 15,
@@ -49,6 +53,9 @@ _TINYIMG_RDED_TO_MAMMOTH = [
     50, 132, 5, 134, 69, 39, 40, 24, 3, 34, 61, 124, 72, 184, 64, 80, 117, 190,
     108, 29, 199, 115, 75, 183, 57
 ]
+_TINYIMG_MAMMOTH_TO_RDED = [0] * 200
+for _idx_rded, _idx_mammoth in enumerate(_TINYIMG_RDED_TO_MAMMOTH):
+    _TINYIMG_MAMMOTH_TO_RDED[_idx_mammoth] = _idx_rded
 
 
 class _DatasetNormToImageNetNorm(nn.Module):
@@ -73,6 +80,21 @@ class _DatasetNormToImageNetNorm(nn.Module):
         x_raw = x * self.src_std + self.src_mean
         return (x_raw - self.dst_mean) / self.dst_std
 
+class _TeacherWithRaw(nn.Module):
+    def __init__(self, model: nn.Module, permute: Optional[nn.Module] = None):
+        super().__init__()
+        self.model = model
+        self.permute = permute
+
+    def forward_raw(self, x: torch.Tensor) -> torch.Tensor:
+        return self.model(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(x)
+        if self.permute is not None:
+            out = self.permute(out)
+        return out
+
 
 class _LogitPermute(nn.Module):
     """
@@ -91,6 +113,28 @@ class _LogitPermute(nn.Module):
 
 class ErRDED(Er):
     NAME = "er_rded"
+
+    def _dbg_counts(self, tag: str, y: torch.Tensor, nclass: int = 200, max_show: int = 40):
+        y = y.detach().view(-1).long().cpu()
+        uniq, cnt = torch.unique(y, return_counts=True)
+        pairs = sorted([(int(u), int(c)) for u, c in zip(uniq, cnt)], key=lambda x: x[0])
+        head = pairs[:max_show]
+        tail = pairs[-max_show:] if len(pairs) > max_show else []
+        print(f"[DBG:{tag}] n={y.numel()} uniq={len(pairs)} min={int(uniq.min())} max={int(uniq.max())}")
+        print(f"[DBG:{tag}] head={head}")
+        if tail:
+            print(f"[DBG:{tag}] tail={tail}")
+
+    def _dbg_sample_ds(self, tag: str, ds, k: int = 256):
+        ys = []
+        n = min(len(ds), k)
+        for i in range(n):
+            x, y = ds[i]
+            yi = int(y.item()) if torch.is_tensor(y) else int(y)
+            ys.append(yi)
+        y = torch.tensor(ys, dtype=torch.long)
+        self._dbg_counts(tag, y)
+
 
     @staticmethod
     def get_parser(parser):
@@ -128,6 +172,7 @@ class ErRDED(Er):
         g.add_argument("--rded_replay_bs", type=int, default=0, help="Batch size for KD replay; 0 uses minibatch_size.")
         g.add_argument("--rded_teacher_arch", type=str, default=None, help="Teacher arch to use for KD if --teacher_ckpt is not provided (e.g., resnet18_modified).")
         g.add_argument("--rded_teacher_dataset", type=str, default="cifar100", help="Dataset key for teacher loader (e.g., cifar100, cifar10, tinyimagenet).")
+        g.add_argument("--rded_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->RDED label mapping from teacher.")
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
@@ -173,15 +218,50 @@ class ErRDED(Er):
         self._rded_factor = int(getattr(args, "rded_factor", 2))
         self._rded_input_size = int(getattr(args, "rded_input_size", 32))
         self._rded_max_scale_crops = float(getattr(args, "rded_max_scale_crops", 1.0))
+        self._tinyimg_perm: Optional[torch.Tensor] = None  # legacy, unused
+        self._tinyimg_inv_perm: Optional[torch.Tensor] = None  # legacy, unused
+        self._tinyimg_cur_to_rded: Optional[torch.Tensor] = None
+        self._tinyimg_rded_to_cur: Optional[torch.Tensor] = None
+        self._tinyimg_map_k = int(getattr(args, "rded_tinyimg_map_k", 32))
+        if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
+            # We do NOT rely on a hard-coded permutation. Instead we infer the mapping on-the-fly
+            # (per task) by probing the teacher on real samples of each current class.
+            n_classes = int(getattr(self.dataset, "N_CLASSES", 200) or 200)
+            self._tinyimg_cur_to_rded = torch.full((n_classes,), -1, dtype=torch.long)
+            self._tinyimg_rded_to_cur = torch.full((200,), -1, dtype=torch.long)
+            if self._teacher_dataset == "cifar100":
+                self._teacher_dataset = "tinyimagenet"
+                args.rded_teacher_dataset = "tinyimagenet"
+            if self._teacher_arch is None:
+                self._teacher_arch = "resnet18_modified"
+                args.rded_teacher_arch = "resnet18_modified"
+            if self._rded_input_size == 32:
+                self._rded_input_size = 64
+                args.rded_input_size = 64
         self._rded_replay_transform = self._build_rded_replay_transform()
+
+        mean, std = self._infer_dataset_norm_stats()
+        print(f"[DBG dataset norm stats] mean={mean} std={std} dataset_NAME={getattr(self.dataset, 'NAME', None)}")
+
+        if self._rded_debug and getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
+            print("[DEBUG] permute_classes =", getattr(self.args, "permute_classes", None))
+            co = getattr(self.args, "class_order", None)
+            if co is None:
+                print("[DEBUG] class_order = None (identity assumed by Mammoth?)")
+            else:
+                try:
+                    co_list = [int(x) for x in list(co)]
+                    print("[DEBUG] class_order[0:30] =", co_list[:30])
+                    print("[DEBUG] class_order is identity? =", all(co_list[i] == i for i in range(len(co_list))))
+                except Exception as e:
+                    print("[DEBUG] failed to parse class_order:", e)
+
+
 
         # If KD is enabled, normalize inputs into ImageNet space to match official RDED teachers.
         self._rded_input_bridge: Optional[_DatasetNormToImageNetNorm] = None
         self._rded_src_mean = None
         self._rded_src_std = None
-        self._tinyimg_perm = None
-        if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
-            self._tinyimg_perm = torch.tensor(_TINYIMG_RDED_TO_MAMMOTH, dtype=torch.long)
         if self._kd_enabled:
             src_mean, src_std = self._infer_dataset_norm_stats()
             if src_mean is not None and src_std is not None and not self._is_imagenet_stats(src_mean, src_std):
@@ -243,6 +323,156 @@ class ErRDED(Er):
                 return x, y
 
             raise TypeError(type(item))
+
+    class _LabelMapDataset(Dataset):
+        """
+        Lightweight wrapper to remap integer labels on the fly.
+        """
+        def __init__(self, base: Dataset, label_map: torch.Tensor):
+            self.base = base
+            self.label_map = label_map.clone().long()
+
+        def __len__(self):
+            return len(self.base)
+
+        def __getitem__(self, idx):
+            x, y = self.base[idx]
+            if torch.is_tensor(y):
+                yi = int(y.item())
+            else:
+                yi = int(y)
+            if 0 <= yi < self.label_map.numel():
+                y = int(self.label_map[yi].item())
+            return x, y
+
+    class _LabelOffsetDataset(Dataset):
+        """
+        Adds a constant offset to integer labels (task-local -> global).
+        """
+        def __init__(self, base: Dataset, offset: int):
+            self.base = base
+            self.offset = int(offset)
+
+        def __len__(self):
+            return len(self.base)
+
+        def __getitem__(self, idx):
+            x, y = self.base[idx]
+            if torch.is_tensor(y):
+                y = y.long() + self.offset
+            else:
+                y = int(y) + self.offset
+            return x, y
+
+    def _ensure_tinyimg_mapping(self, dataset: Dataset, device: torch.device, target_labels: List[int]) -> None:
+        """
+        Infers missing current->RDED TinyImageNet class id mapping by running the (official) RDED teacher
+        on real samples for those classes. This avoids relying on a brittle static permutation.
+        """
+        if self._tinyimg_cur_to_rded is None or self._tinyimg_rded_to_cur is None:
+            return
+
+        target_labels = [int(c) for c in target_labels]
+        if not target_labels:
+            return
+
+        cur_to_rded = self._tinyimg_cur_to_rded
+        missing = [c for c in target_labels if 0 <= c < cur_to_rded.numel() and int(cur_to_rded[c].item()) < 0]
+        if not missing:
+            return
+
+        teacher = self._get_teacher_model(device)
+        if teacher is None:
+            raise RuntimeError("TinyImageNet label mapping requires a teacher model.")
+
+        # If the teacher wrapper includes the dataset->ImageNet bridge, feed dataset-normalized inputs.
+        # Otherwise, feed ImageNet-normalized inputs directly.
+        use_bridge = self._rded_src_mean is not None and self._rded_src_std is not None
+        if use_bridge:
+            mean, std = self._infer_dataset_norm_stats()
+            if mean is None or std is None:
+                raise RuntimeError("TinyImageNet label mapping requires dataset MEAN/STD.")
+            mean_t = torch.tensor(mean, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+            std_t = torch.tensor(std, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        else:
+            mean_t = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+            std_t = torch.tensor(_IMAGENET_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+
+        label_to_row = {int(c): i for i, c in enumerate(missing)}
+        logit_sums = torch.zeros((len(missing), 200), dtype=torch.float32, device=device)
+        counts = torch.zeros((len(missing),), dtype=torch.long, device=device)
+        k = max(1, int(self._tinyimg_map_k))
+
+        loader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=0)
+        with torch.no_grad():
+            for xb, yb in loader:
+                if int(counts.min().item()) >= k:
+                    break
+
+                if not torch.is_tensor(yb):
+                    yb = torch.as_tensor(yb)
+
+                take = torch.zeros_like(yb, dtype=torch.bool)
+                yb_cpu = yb.detach().cpu().tolist()
+                for i, yi in enumerate(yb_cpu):
+                    row = label_to_row.get(int(yi))
+                    if row is None:
+                        continue
+                    if int(counts[row].item()) < k:
+                        take[i] = True
+                if not bool(take.any()):
+                    continue
+
+                xb = xb[take].to(device, non_blocking=True)
+                yb_take = yb[take].to(device, non_blocking=True)
+                if not xb.dtype.is_floating_point:
+                    xb = xb.float()
+                # Convert raw [0,1] -> (dataset-normalized if bridge else ImageNet-normalized).
+                if self._rded_debug:
+                    xb_dbg = xb.detach()
+                    print("[DEBUG] mapping probe xb PRE-norm stats:",
+                        "min=", float(xb_dbg.min()),
+                        "max=", float(xb_dbg.max()),
+                        "mean=", float(xb_dbg.mean()),
+                        "std=", float(xb_dbg.std(unbiased=False)))
+
+
+                xb = (xb - mean_t) / std_t
+
+                logits = teacher(xb)
+                if logits.dim() != 2 or logits.size(1) != 200:
+                    raise RuntimeError(f"Expected teacher logits [B,200], got {tuple(logits.shape)}.")
+
+                for logit_row, yi in zip(logits, yb_take):
+                    c = int(yi.item())
+                    row = label_to_row.get(c)
+                    if row is None or int(counts[row].item()) >= k:
+                        continue
+                    logit_sums[row] += logit_row
+                    counts[row] += 1
+
+        for c in missing:
+            row = label_to_row[c]
+            if int(counts[row].item()) == 0:
+                raise RuntimeError(f"Could not infer TinyImageNet mapping for current label {c}.")
+
+            scores = logit_sums[row]
+            ranked = torch.argsort(scores, descending=True).tolist()
+            chosen_rded = None
+            for cand in ranked[:50]:
+                prev_cur = int(self._tinyimg_rded_to_cur[cand].item())
+                if prev_cur < 0 or prev_cur == c:
+                    chosen_rded = int(cand)
+                    break
+            if chosen_rded is None:
+                chosen_rded = int(ranked[0])
+
+            prev = int(self._tinyimg_cur_to_rded[c].item())
+            if prev >= 0 and prev != chosen_rded and self._rded_debug:
+                print(f"[ErRDED-DEBUG] tinyimg mapping changed for cur={c}: {prev} -> {chosen_rded}")
+
+            self._tinyimg_cur_to_rded[c] = int(chosen_rded)
+            self._tinyimg_rded_to_cur[int(chosen_rded)] = int(c)
 
     def _extract_indexable_train_ds(self, dataset) -> Dataset:
         if hasattr(dataset, "train_loader") and dataset.train_loader is not None:
@@ -357,6 +587,12 @@ class ErRDED(Er):
         if not arch:
             arch = "resnet18_modified" if "cifar" in dataset_key or dataset_key == "tinyimagenet" else "resnet18"
 
+        print("[ErRDED-DEBUG] teacher build:",
+            f"dataset_key={dataset_key}",
+            f"arch={arch}",
+            f"expects_rded_order={'YES (official RDED)' if True else 'unknown'}")
+
+
         dataset_nclass = {
             "cifar10": 10,
             "cifar100": 100,
@@ -417,19 +653,11 @@ class ErRDED(Er):
             )
             modules.append(bridge)
         modules.append(teacher)
-        if self._tinyimg_perm is not None:
-            n_out = None
-            if hasattr(teacher, "fc") and getattr(teacher.fc, "out_features", None) is not None:
-                n_out = int(teacher.fc.out_features)
-            elif hasattr(teacher, "classifier") and getattr(teacher.classifier, "out_features", None) is not None:
-                n_out = int(teacher.classifier.out_features)
-            # Only append permuter if dimensions line up.
-            if n_out is None or n_out == self._tinyimg_perm.numel():
-                modules.append(_LogitPermute(self._tinyimg_perm.to(next(teacher.parameters()).device)))
-        if len(modules) == 1:
-            wrapped = teacher
-        else:
-            wrapped = nn.Sequential(*modules)
+
+        base = teacher if len(modules) == 1 else nn.Sequential(*modules)
+        # Keep logits in the teacher's native label space; we align them to Mammoth labels
+        # explicitly (and per-task) when computing KD and when preparing distillation labels.
+        wrapped = _TeacherWithRaw(base, permute=None)
         for p in wrapped.parameters():
             p.requires_grad = False
         wrapped.eval()
@@ -458,6 +686,7 @@ class ErRDED(Er):
                 print("[ErRDED-DEBUG] KD enabled but no teacher model available; skipping KD step.")
             return None
 
+        student_logits = self.net(mix_inputs)
         with torch.no_grad():
             if self._rded_debug:
                 mi = mix_inputs.detach()
@@ -480,11 +709,33 @@ class ErRDED(Er):
                     f"mean={mi_mean:.5f}",
                     f"std={mi_std:.5f}",
                 )
-            soft_mix_label = F.softmax(teacher(mix_inputs) / temperature, dim=1)
+            teacher_logits = teacher(mix_inputs)
 
-        student_logits = self.net(mix_inputs)
-        soft_pred_mix_label = F.log_softmax(student_logits / temperature, dim=1)
-        kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
+        # TinyImageNet: compute KD only over mapped (seen) classes, because teacher logits are in RDED label space.
+        if (
+            self._tinyimg_cur_to_rded is not None
+            and teacher_logits.dim() == 2
+            and teacher_logits.size(1) == 200
+            and student_logits.dim() == 2
+            and student_logits.size(1) >= 200
+        ):
+            cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
+            cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
+            if cur_ids.numel() > 0:
+                rded_ids = cur_to_rded[cur_ids]
+                teacher_sub = teacher_logits.index_select(1, rded_ids)
+                student_sub = student_logits.index_select(1, cur_ids)
+                soft_mix_label = F.softmax(teacher_sub / temperature, dim=1)
+                soft_pred_mix_label = F.log_softmax(student_sub / temperature, dim=1)
+                kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
+            else:
+                if self._rded_debug:
+                    print("[ErRDED-DEBUG] KD: tinyimg mapping not ready; skipping KD step.")
+                return None
+        else:
+            soft_mix_label = F.softmax(teacher_logits / temperature, dim=1)
+            soft_pred_mix_label = F.log_softmax(student_logits / temperature, dim=1)
+            kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
 
         if self._rded_debug:
             sums = soft_mix_label.sum(dim=1)
@@ -501,6 +752,60 @@ class ErRDED(Er):
             raw_ds = getattr(dataset, "train_dataset", None) or dataset
 
         distill_ds: Dataset = self._XYDataset(raw_ds)
+        tinyimg_label_map = False
+
+        cur_labels_current: List[int] = []
+
+        # Convert task-local labels (e.g., 0-19) back to global class ids before distillation.
+        try:
+            if hasattr(self.dataset, "get_offsets"):
+                start_c, end_c = self.dataset.get_offsets(getattr(self, "current_task", None))
+                max_local = end_c - start_c - 1
+                # Heuristic: if labels are within [0, max_local], treat them as task-local.
+                seen_local = self._seen_classes(distill_ds, device)
+                if seen_local and max(seen_local) <= max_local:
+                    distill_ds = self._LabelOffsetDataset(distill_ds, offset=start_c)
+                    if self._rded_debug:
+                        seen1 = self._seen_classes(distill_ds, device)
+                        print("[DEBUG] end_task: labels AFTER offset:", seen1[:25], "...", seen1[-5:] if len(seen1) > 5 else seen1)
+                        print("[DEBUG] end_task: start_c/end_c:", start_c, end_c)
+
+        except Exception:
+            pass
+
+        # Keep a handle to the dataset in current label space (after any offset, before RDED mapping).
+        distill_src_ds = distill_ds
+
+        # TinyImageNet: map current labels -> RDED teacher labels (per-task, inferred from teacher).
+        if self._tinyimg_cur_to_rded is not None and not self._rded_identity:
+            cur_labels_current = self._seen_classes(distill_src_ds, device)
+            self._ensure_tinyimg_mapping(distill_src_ds, device, cur_labels_current)
+            distill_ds = self._LabelMapDataset(distill_src_ds, self._tinyimg_cur_to_rded)
+            tinyimg_label_map = True
+        else:
+            cur_labels_current = self._seen_classes(distill_src_ds, device)
+
+
+        if self._rded_debug:
+            try:
+                # base mapping for ORIGINAL mammoth ids (unpermuted) -> RDED
+                base_m2r = torch.tensor(_TINYIMG_MAMMOTH_TO_RDED, dtype=torch.long)
+
+                co = getattr(self.args, "class_order", None)
+                if co is None:
+                    order_list = list(range(200))  # identity
+                else:
+                    order_list = [int(x) for x in list(co)]  # orig -> current
+
+                inv_order = [0] * 200                         # current -> orig
+                for orig, cur in enumerate(order_list):
+                    inv_order[int(cur)] = int(orig)
+
+                expected = sorted(base_m2r[torch.tensor([inv_order[c] for c in cur_labels_sorted])].tolist())
+                print("[DEBUG] expected mapped current->RDED under class_order:", expected)
+            except Exception as e:
+                print("[DEBUG] expected mapping computation failed:", e)
+
 
         per_class = int(self._rded_per_class)
         if per_class <= 0:
@@ -545,6 +850,14 @@ class ErRDED(Er):
             xs = torch.stack(xs_list, dim=0)
             ys = torch.tensor(ys_list, dtype=torch.long)
         else:
+            cur_labels = sorted(cur_labels_current)
+            print("[DEBUG] raw current labels seen:", cur_labels[:30], "...", cur_labels[-5:])
+
+            if self._tinyimg_cur_to_rded is not None:
+                mapped = [int(self._tinyimg_cur_to_rded[c].item()) for c in cur_labels if 0 <= c < 200]
+                print("[DEBUG] mapped current->RDED (unsorted):", mapped)
+                print("[DEBUG] mapped current->RDED (sorted):", sorted(mapped))
+
             synth_ds = self._rded.distill(distill_ds, per_class=per_class, device=str(device))
             if len(synth_ds) == 0:
                 try:
@@ -554,6 +867,10 @@ class ErRDED(Er):
                 return
             xs = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
             ys = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
+            if tinyimg_label_map and self._tinyimg_rded_to_cur is not None:
+                ys = self._tinyimg_rded_to_cur[ys]
+                if int((ys < 0).any().item()):
+                    raise RuntimeError("TinyImageNet: some distilled labels could not be mapped back to current ids.")
 
             try:
                 sample = raw_ds[0]
@@ -623,6 +940,7 @@ class ErRDED(Er):
 
         device = self._get_device()
         real_inputs, real_labels = inputs, labels
+
         real_batch_size = real_inputs.shape[0]
 
         # ----
@@ -671,23 +989,31 @@ class ErRDED(Er):
                                 try:
                                     probe_y = pin_batch[1].to(device)
                                     with torch.no_grad():
-                                        probe_logits = teacher(mix_inputs)
-                                    probe_pred = probe_logits.argmax(dim=1)
-                                    probe_acc = float((probe_pred == probe_y).float().mean().item())
-                                    pred_min = int(probe_pred.min().item())
-                                    pred_max = int(probe_pred.max().item())
-                                    y_min = int(probe_y.min().item())
-                                    y_max = int(probe_y.max().item())
-                                    n_pred = int(torch.unique(probe_pred).numel())
-                                    n_y = int(torch.unique(probe_y).numel())
-                                    print(
-                                        "[ErRDED-DEBUG] KD teacher top1 vs replay labels:",
-                                        f"acc={probe_acc*100.0:.2f}%",
-                                        f"pred_min/max=({pred_min},{pred_max})",
-                                        f"y_min/max=({y_min},{y_max})",
-                                        f"uniq_pred={n_pred}",
-                                        f"uniq_y={n_y}",
-                                    )
+                                        logits_rded = teacher(mix_inputs)
+                                        if self._tinyimg_cur_to_rded is not None and logits_rded.dim() == 2 and logits_rded.size(1) == 200:
+                                            cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
+                                            cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
+                                            rded_ids = cur_to_rded[cur_ids]
+                                            logits_sub = logits_rded.index_select(1, rded_ids)
+                                            pred_sub = logits_sub.argmax(dim=1)
+                                            pred_cur = cur_ids[pred_sub]
+                                            acc = float((pred_cur == probe_y).float().mean().item())
+                                            print(
+                                                "[ErRDED-DEBUG] teacher vs replay labels (mapped):",
+                                                f"acc={acc*100.0:.2f}%",
+                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
+                                                f"pred_min/max=({int(pred_cur.min())},{int(pred_cur.max())})",
+                                            )
+                                        else:
+                                            pred_raw = logits_rded.argmax(dim=1)
+                                            acc = float((pred_raw == probe_y).float().mean().item())
+                                            print(
+                                                "[ErRDED-DEBUG] teacher vs replay labels (raw):",
+                                                f"acc={acc*100.0:.2f}%",
+                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
+                                                f"pred_min/max=({int(pred_raw.min())},{int(pred_raw.max())})",
+                                            )
+
                                 except Exception as e:
                                     print(f"[ErRDED-DEBUG] KD teacher top1 probe failed: {e}")
                                 teacher_probe_done = True
