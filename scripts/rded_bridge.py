@@ -49,8 +49,6 @@ def main():
 
     device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
 
-    # Some upstream modules parse sys.argv on import; sanitize argv to avoid
-    # our caller's CLI flags being mis-read.
     old_argv = sys.argv
     sys.argv = [old_argv[0]]
     try:
@@ -60,7 +58,7 @@ def main():
                 import inspect
                 print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
         except Exception:
-            from synthesize.api import distill_dataset  # fallback if RDED is already on PYTHONPATH
+            from synthesize.api import distill_dataset
             if debug:
                 import inspect
                 print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
@@ -117,8 +115,6 @@ def main():
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
-    # Some downstream imports (e.g., RDED/argument.py) also parse sys.argv
-    # when distill_dataset executes. Keep argv clean for the duration.
     old_argv = sys.argv
     sys.argv = [old_argv[0]]
     try:

@@ -90,7 +90,6 @@ class ProtectedBuffer(Buffer):
                 index = self.sample_selection_fn(self.num_seen_examples)
             self.num_seen_examples += 1
             if index >= 0:
-                # Skip protected slots
                 if index < self.protected_size:
                     continue
 

@@ -90,7 +90,6 @@ class RDEDDistiller:
             y_out = y_out.float()
         return TensorDataset(x_out, y_out)
     
-    # load entire dataset into memory efficiently
     def _gather(self, dataset, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     
         if isinstance(dataset, DataLoader):
@@ -134,7 +133,6 @@ class RDEDDistiller:
             if isinstance(batch, (list, tuple)) and len(batch) >= 2:
                 xb = batch[0]
                 yb = batch[1]
-                # Prefer unnormalized/not-augmented view when available (e.g., MyCIFAR100 returns it at idx 2)
                 if len(batch) >= 3 and torch.is_tensor(batch[2]) and torch.is_tensor(xb):
                     if batch[2].shape == xb.shape:
                         xb = batch[2]
@@ -190,7 +188,6 @@ class RDEDDistiller:
         return x_s, y_s
     
 
-    #
     def _run_via_subprocess(self, x:torch.Tensor, y:torch.Tensor, per_class: int,
                             device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.rded_root is None:
@@ -200,7 +197,6 @@ class RDEDDistiller:
             raise FileNotFoundError(f"main.py not found at {main_py}, subprocess")
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            # save input to cpu .pt files 
             in_x = td / "in_x.pt"
             in_y = td / "in_y.pt"
             out_x = td / "out_x.pt"
@@ -241,7 +237,6 @@ class RDEDDistiller:
             cfg_json.write_text(json.dumps(cfg_min))
             print(f"[RDED-ADAPTER] subprocess cfg_json={cfg_json} cfg_keys={sorted(cfg_min.keys())}")
 
-            # commands
             cmd = [
                 sys.executable,
                 str(main_py),
@@ -287,15 +282,14 @@ class RDEDDistiller:
     def _run_rded(self, x: torch.Tensor, y: torch.Tensor, per_class: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.backend is None:
             raise RuntimeError("rded backend not found, _run_rded")
-        # call backend
-        #x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+        
         out = self.backend(x, y, per_class, self.cfg, device)
         if isinstance(out, tuple) and len(out) == 3:
             x_s, y_s, y_hard = out
         else:
             x_s, y_s = out
             y_hard = None
-        # check output
+
         if not isinstance(x_s, torch.Tensor) or not isinstance(y_s, torch.Tensor):
             raise TypeError("RDED backend not return (Tensor, Tensor), _run_rded")
         if x_s.dim() != 4 or y_s.dim() != 1 or x_s.shape[0] != y_s.shape[0]:
@@ -349,7 +343,7 @@ class RDEDDistiller:
                     print(f"[RDEDDistiller] {path}.{name} is not callable")
 
         if self.cfg.get("debug", False):
-            print("[RDEDDistiller] No Python backend found, will fall back to subprocess bridge.")
+            print("[RDEDDistiller] No Python backend found, fall back to subprocess bridge.")
         return None
 
 

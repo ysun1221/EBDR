@@ -15,7 +15,7 @@ from .utils import load_model
 from tqdm import tqdm
 from torchvision import transforms
 from .utils import MultiRandomCrop, normalize, denormalize, selector, mix_images
-from validation.utils import ImageFolder  # or your try/except like before
+from validation.utils import ImageFolder
 import numpy as np
 from PIL import Image
 import os
@@ -52,7 +52,6 @@ def init_images_cuda(args, model, device: torch.device):
     )
 
     for c, (images, labels) in enumerate(tqdm(train_loader)):
-        # key change: force selector's internal 'device' to CUDA
         images = selector(
             args.ipc * args.factor**2,
             model,
@@ -60,7 +59,7 @@ def init_images_cuda(args, model, device: torch.device):
             labels,
             args.input_size,
             m=args.num_crop,
-            device=device,          # <-- THIS fixes the device mismatch
+            device=device,
         )
         images = mix_images(images, args.input_size, args.factor, args.ipc)
         save_images(args, denormalize(images), c)
