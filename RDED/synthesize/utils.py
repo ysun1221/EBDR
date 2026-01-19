@@ -42,7 +42,6 @@ def fit_teacher_input(model, x, out_size):
     return pad(x, out_size)
 
 
-# use 0 to pad "other three picture"
 def pad(input_tensor, target_height, target_width=None):
     if target_width is None:
         target_width = target_height

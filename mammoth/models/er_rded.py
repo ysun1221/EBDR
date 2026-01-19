@@ -9,6 +9,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as tv_transforms
+import torchvision
+from torchvision.utils import save_image
+
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RDED_DIR = os.path.join(PROJECT_ROOT, "RDED")
@@ -732,11 +735,9 @@ class ErRDED(Er):
 
             def __getitem__(self, idx):
                 item = self.base[idx]
-                # Mammoth common: (aug_224, y, not_aug_32)
                 x224, y, x32 = item[0], item[1], item[2]
                 if not torch.is_tensor(x32):
                     x32 = torch.as_tensor(x32)
-                # x32 expected [C,H,W] in [0,1]
                 x = x32.unsqueeze(0).float()
                 x = F.interpolate(x, size=(self.out_size, self.out_size), mode="bilinear", align_corners=False)
                 x = x.squeeze(0)
@@ -928,24 +929,21 @@ class ErRDED(Er):
                     print(f"[DBG STREAM_TEACHER] acc={acc*100:.2f}% y_minmax=({int(real_labels.min())},{int(real_labels.max())}) "
                         f"pred_minmax=({int(pred_cur.min())},{int(pred_cur.max())})")
 
-        # =========================
-        # (A) STREAM CE + RAW CE in ONE step
-        # =========================
+        #ce step
         self.opt.zero_grad(set_to_none=True)
 
         outputs_real = self.net(real_inputs)
         ce_loss = self.loss(outputs_real, real_labels)
 
         total_loss = ce_loss
-        raw_ce = None  # for logging/return
+        raw_ce = None
 
-        # ---- RAW REPLAY (unprotected) CE ----
         if self._store_raw_replay:
             if isinstance(self.buffer, ProtectedBuffer):
                 raw_batch = self.buffer.get_data_unprotected(
                     size=int(self._rded_replay_bs),
                     transform=self.transform,
-                    device=device,   # <-- use `device` you computed above
+                    device=device, 
                 )
             else:
                 raw_batch = self.buffer.get_data(
@@ -964,12 +962,9 @@ class ErRDED(Er):
                     print(f"[DBG RAW CE] raw_x={tuple(raw_x.shape)} "
                         f"raw_y={int(raw_y.min())}..{int(raw_y.max())} raw_ce={raw_ce.item():.4f}")
 
-        # single backward/step for CE parts
         total_loss.backward()
         self.opt.step()
 
-
-        # replay kd step
         kd_loss_mean = None
         if self._kd_enabled and hasattr(self.buffer, "get_data_by_index") and not self.buffer.is_empty():
             teacher = self._get_teacher_model(device)

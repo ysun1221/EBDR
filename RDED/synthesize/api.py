@@ -53,19 +53,17 @@ def init_images_cuda(args, model, device: torch.device):
 
     for c, (images, labels) in enumerate(tqdm(train_loader)):
 
+        #debug
         if c == 0:
-            # images might be 4D or 5D depending on MultiRandomCrop implementation
             print("[DBG DISTILL LOADER] images.shape=", tuple(images.shape),
                 "labels min/max=", int(labels.min()), int(labels.max()),
                 "labels uniq head=", labels.unique()[:10].tolist())
-            # print rough stats on the tensor that is about to go into selector (may be already normalized)
             t = images if images.dim() == 4 else images.reshape(-1, *images.shape[-3:])
             print("[DBG DISTILL LOADER] stats min/max/mean/std=",
                 float(t.min()), float(t.max()), float(t.mean()), float(t.std(unbiased=False)))
 
-            # PROBE: make the probe match selector() behavior (pad crop -> args.input_size)
-            probe = t[:8].to(device, non_blocking=True)   # device is cuda in your run
-            probe = pad(probe, args.input_size)           # e.g., 112 -> 224 for vit + factor=2
+            probe = t[:8].to(device, non_blocking=True)
+            probe = pad(probe, args.input_size)    
             with torch.no_grad():
                 out = model(probe)
             print("[DBG TEACHER OUT] logits.shape=", tuple(out.shape),

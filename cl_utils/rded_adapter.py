@@ -7,11 +7,7 @@ from torch.utils.data import DataLoader, TensorDataset, IterableDataset
 from pathlib import Path
 
 class RDEDDistiller:
-    # cfg: dict of rded hyperparameters
-    # backend: optional python callable implementing the rded entry point
-    # gather: optional override for the batch size when loading original dataset into memory
-    # rded root: optional absolute path to rded repo
-    # main py rel: relative path to main.py inside rded root
+
     def __init__(self, cfg: Dict[str, Any], backend: Optional[Callable] = None,
                  gather_bs: Optional[int] = None, rded_root: Optional[str]=None, main_py_rel: str="main.py"):
         self.cfg = dict(cfg or {})
@@ -29,11 +25,7 @@ class RDEDDistiller:
                         sys.path.insert(0, ep)
         self.backend = backend or self._resolve_backend()
 
-    # distill dataset into small class balanced tensordataset
-    # dataset: any pytorch dataset, dataset[i] -> (image_tensor, label)
-    # per_class: target # of synthetic images per class
-    # device: cuda, cpu or none
-    # returns tensordataset(images, labels) on cpu, contiguous, ready for replay buffer
+
     def distill(self, dataset, per_class, device: Optional[str]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
