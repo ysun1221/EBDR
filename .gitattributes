@@ -1,3 +1,4 @@
 data/cifar-100-python.tar.gz filter=lfs diff=lfs merge=lfs -text
 data/cifar-100-python/train filter=lfs diff=lfs merge=lfs -text
 /root/RDED_CL/teacher_checkpoints/cifar100_vit_base_patch16_224.pth filter=lfs diff=lfs merge=lfs -text
+teacher_checkpoints/*.pth filter=lfs diff=lfs merge=lfs -text
