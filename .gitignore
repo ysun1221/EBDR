@@ -17,3 +17,8 @@ venv
 data/
 teacher_checkpoints/
 data/cifar-100-python/
+hf_cache/
+**/hf_cache/
+**/hub/
+*.bin
+*.safetensors
