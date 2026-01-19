@@ -22,3 +22,4 @@ hf_cache/
 **/hub/
 *.bin
 *.safetensors
+hf_cache/
