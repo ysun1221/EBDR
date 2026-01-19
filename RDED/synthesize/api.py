@@ -14,7 +14,7 @@ from .utils import load_model
 
 from tqdm import tqdm
 from torchvision import transforms
-from .utils import MultiRandomCrop, normalize, denormalize, selector, mix_images
+from .utils import MultiRandomCrop, normalize, denormalize, selector, mix_images, pad
 from validation.utils import ImageFolder
 import numpy as np
 from PIL import Image
@@ -52,6 +52,27 @@ def init_images_cuda(args, model, device: torch.device):
     )
 
     for c, (images, labels) in enumerate(tqdm(train_loader)):
+
+        if c == 0:
+            # images might be 4D or 5D depending on MultiRandomCrop implementation
+            print("[DBG DISTILL LOADER] images.shape=", tuple(images.shape),
+                "labels min/max=", int(labels.min()), int(labels.max()),
+                "labels uniq head=", labels.unique()[:10].tolist())
+            # print rough stats on the tensor that is about to go into selector (may be already normalized)
+            t = images if images.dim() == 4 else images.reshape(-1, *images.shape[-3:])
+            print("[DBG DISTILL LOADER] stats min/max/mean/std=",
+                float(t.min()), float(t.max()), float(t.mean()), float(t.std(unbiased=False)))
+
+            # PROBE: make the probe match selector() behavior (pad crop -> args.input_size)
+            probe = t[:8].to(device, non_blocking=True)   # device is cuda in your run
+            probe = pad(probe, args.input_size)           # e.g., 112 -> 224 for vit + factor=2
+            with torch.no_grad():
+                out = model(probe)
+            print("[DBG TEACHER OUT] logits.shape=", tuple(out.shape),
+                "probe.shape=", tuple(probe.shape))
+
+
+
         images = selector(
             args.ipc * args.factor**2,
             model,
@@ -63,6 +84,16 @@ def init_images_cuda(args, model, device: torch.device):
         )
         images = mix_images(images, args.input_size, args.factor, args.ipc)
         save_images(args, denormalize(images), c)
+
+class SubsetLogits(nn.Module):
+    def __init__(self, teacher, keep_idx):
+        super().__init__()
+        self.teacher = teacher
+        self.register_buffer("keep_idx", torch.tensor(keep_idx, dtype=torch.long))
+
+    def forward(self, x):
+        logits = self.teacher(x)
+        return logits.index_select(1, self.keep_idx.to(logits.device))
 
 
 class CpuLogitsWrapper(nn.Module):
@@ -168,10 +199,15 @@ def distill_dataset(
         pretrained=True,
         classes=full_classes,
     )
-    teacher = nn.DataParallel(teacher).cuda()
+    teacher = teacher.cuda()
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad = False
+
+    cls_list = sorted(int(c) for c in classes)
+    teacher_use = SubsetLogits(teacher, cls_list)
+
+    
 
     from .main import init_images
     try:
@@ -191,31 +227,6 @@ def distill_dataset(
                 img = img * 255.0
             img = img.clamp(0, 255).round().to(torch.uint8)
         return img.permute(1, 2, 0)
-
-    cls_list = sorted(int(c) for c in classes)
-
-    teacher_use = teacher
-    if cls_list:
-        try:
-            model_obj = teacher_use.module if hasattr(teacher_use, "module") else teacher_use
-            if hasattr(model_obj, "fc") and isinstance(model_obj.fc, nn.Linear):
-                old = model_obj.fc
-                idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
-                new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
-                new.weight.data.copy_(old.weight.data.index_select(0, idx))
-                if old.bias is not None:
-                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
-                model_obj.fc = new
-            elif hasattr(model_obj, "classifier") and isinstance(model_obj.classifier, nn.Linear):
-                old = model_obj.classifier
-                idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
-                new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
-                new.weight.data.copy_(old.weight.data.index_select(0, idx))
-                if old.bias is not None:
-                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
-                model_obj.classifier = new
-        except Exception:
-            teacher_use = teacher
 
     with TemporaryDirectory() as td:
         td = Path(td)
@@ -254,6 +265,10 @@ def distill_dataset(
         )
         teacher_use_cpu = CpuLogitsWrapper(teacher_use)
         with torch.no_grad():
+            dummy = torch.zeros(2, 3, input_size, input_size, device=device)
+            out = teacher_use(dummy)
+            print("[DBG TEACHER_USE FINAL] out.shape=", tuple(out.shape), "expected=", len(cls_list))
+            assert out.shape[1] == len(cls_list), "teacher_use is not subsetted!"
             init_images_cuda(args, model=teacher_use, device=torch.device("cuda"))
 
         syn_classes = list(range(len(cls_list)))

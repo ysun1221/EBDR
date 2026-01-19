@@ -13,6 +13,9 @@ from torch.hub import load_state_dict_from_url
 
 from synthesize.models import ConvNet
 
+#new
+import timm
+
 
 def _resolve_device(
     device: Optional[torch.device],
@@ -28,6 +31,15 @@ def _resolve_device(
         if params:
             return params[0].device
     return torch.device("cpu")
+
+def fit_teacher_input(model, x, out_size):
+    m = model.module if hasattr(model, "module") else model
+    if hasattr(m, "patch_embed") and hasattr(m.patch_embed, "img_size"):
+        H = int(m.patch_embed.img_size[0])
+        if x.shape[-1] != H or x.shape[-2] != H:
+            return F.interpolate(x, size=(H, H), mode="bilinear", align_corners=False)
+        return x
+    return pad(x, out_size)
 
 
 # use 0 to pad "other three picture"
@@ -138,9 +150,12 @@ def selector(
         labels = labels.repeat(m).to(device, non_blocking=True)
 
         batch_size_eff = batch_size or s[0]
-        preds = batched_forward(
-            model, pad(images, size), batch_size_eff, device=device
-        )
+        #preds = batched_forward(
+        #    model, pad(images, size), batch_size_eff, device=device
+        #)
+
+        preds = batched_forward(model, fit_teacher_input(model, images, size), batch_size_eff, device=device)
+
 
         dist = cross_entropy(preds, labels)
 
@@ -229,6 +244,10 @@ def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classe
         elif model_name == "resnet101_modified":
             model = thmodels.__dict__["resnet101"](pretrained=False)
             model = _apply_cifar_stem(model)
+        elif model_name in ["vit_base_patch16_224", "vit_b16_224"]:
+            nclass = len(classes)
+            model = timm.create_model("vit_base_patch16_224", pretrained=False, num_classes=nclass)
+
         else:
             model = thmodels.__dict__[model_name](pretrained=False)
             if dataset in ["cifar10", "cifar100"] and model_name.startswith("resnet"):

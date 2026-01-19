@@ -39,6 +39,9 @@ class RDEDDistiller:
         print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
         x, y = self._gather(dataset, device)
         print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
+        print(f"[DBG GATHER] x stats: min={float(x.min()):.4f} max={float(x.max()):.4f} mean={float(x.mean()):.4f} std={float(x.std(unbiased=False)):.4f}")
+        print(f"[DBG GATHER] looks_imagenet_norm? {float(x.min()) < -0.5 and float(x.max()) > 1.5}")
+
 
         if bool(self.cfg.get("debug", False)):
             print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")

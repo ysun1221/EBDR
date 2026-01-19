@@ -69,8 +69,11 @@ class _DatasetNormToImageNetNorm(nn.Module):
             return x
         if not x.dtype.is_floating_point:
             x = x.float()
+
         x_raw = x * self.src_std + self.src_mean
-        return (x_raw - self.dst_mean) / self.dst_std
+        y = (x_raw - self.dst_mean) / self.dst_std
+
+        return y 
 
 class _TeacherWithRaw(nn.Module):
     def __init__(self, model: nn.Module, permute: Optional[nn.Module] = None):
@@ -215,6 +218,7 @@ class ErRDED(Er):
                 self._rded_src_mean, self._rded_src_std = tuple(src_mean), tuple(src_std)
                 self._rded_input_bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std)
                 self.net = nn.Sequential(self._rded_input_bridge, self.net)
+
 
         cfg: Dict[str, Any] = dict(
             iters=int(args.rded_iters),
@@ -718,12 +722,36 @@ class ErRDED(Er):
     def end_task(self, dataset) -> None:
         device = next(self.net.parameters()).device
 
+        class _Distill224FromNotAug(Dataset):
+            def __init__(self, base, out_size: int):
+                self.base = base
+                self.out_size = int(out_size)
+
+            def __len__(self):
+                return len(self.base)
+
+            def __getitem__(self, idx):
+                item = self.base[idx]
+                # Mammoth common: (aug_224, y, not_aug_32)
+                x224, y, x32 = item[0], item[1], item[2]
+                if not torch.is_tensor(x32):
+                    x32 = torch.as_tensor(x32)
+                # x32 expected [C,H,W] in [0,1]
+                x = x32.unsqueeze(0).float()
+                x = F.interpolate(x, size=(self.out_size, self.out_size), mode="bilinear", align_corners=False)
+                x = x.squeeze(0)
+                return x, y
+
+
         try:
             raw_ds = self._extract_indexable_train_ds(dataset)
         except Exception:
             raw_ds = getattr(dataset, "train_dataset", None) or dataset
 
-        distill_ds: Dataset = self._XYDataset(raw_ds)
+        if int(self._rded_input_size) == 224:
+            distill_ds = _Distill224FromNotAug(raw_ds, out_size=224)
+        else:
+            distill_ds = self._XYDataset(raw_ds)
         tinyimg_label_map = False
 
         try:
@@ -785,7 +813,14 @@ class ErRDED(Er):
             xs = torch.stack(xs_list, dim=0)
             ys = torch.tensor(ys_list, dtype=torch.long)
         else:
+            x0, y0 = self._XYDataset(raw_ds)[0]
+            print("[DBG distill input]", tuple(x0.shape), float(x0.min()), float(x0.max()))
+
             synth_ds = self._rded.distill(distill_ds, per_class=per_class, device=str(device))
+
+            x0, y0 = _Distill224FromNotAug(raw_ds, 224)[0]
+            print("[DBG distill input]", tuple(x0.shape), float(x0.min()), float(x0.max()))
+
             if len(synth_ds) == 0:
                 try:
                     super().end_task(dataset)
@@ -893,12 +928,46 @@ class ErRDED(Er):
                     print(f"[DBG STREAM_TEACHER] acc={acc*100:.2f}% y_minmax=({int(real_labels.min())},{int(real_labels.max())}) "
                         f"pred_minmax=({int(pred_cur.min())},{int(pred_cur.max())})")
 
-        # CE on current stream
+        # =========================
+        # (A) STREAM CE + RAW CE in ONE step
+        # =========================
         self.opt.zero_grad(set_to_none=True)
+
         outputs_real = self.net(real_inputs)
         ce_loss = self.loss(outputs_real, real_labels)
-        ce_loss.backward()
+
+        total_loss = ce_loss
+        raw_ce = None  # for logging/return
+
+        # ---- RAW REPLAY (unprotected) CE ----
+        if self._store_raw_replay:
+            if isinstance(self.buffer, ProtectedBuffer):
+                raw_batch = self.buffer.get_data_unprotected(
+                    size=int(self._rded_replay_bs),
+                    transform=self.transform,
+                    device=device,   # <-- use `device` you computed above
+                )
+            else:
+                raw_batch = self.buffer.get_data(
+                    size=int(self._rded_replay_bs),
+                    transform=self.transform,
+                    device=device,
+                )
+
+            if raw_batch is not None:
+                raw_x, raw_y = raw_batch[0], raw_batch[1]
+                raw_logits = self.net(raw_x)
+                raw_ce = self.loss(raw_logits, raw_y)
+                total_loss = total_loss + raw_ce
+
+                if self._rded_debug:
+                    print(f"[DBG RAW CE] raw_x={tuple(raw_x.shape)} "
+                        f"raw_y={int(raw_y.min())}..{int(raw_y.max())} raw_ce={raw_ce.item():.4f}")
+
+        # single backward/step for CE parts
+        total_loss.backward()
         self.opt.step()
+
 
         # replay kd step
         kd_loss_mean = None
@@ -927,52 +996,6 @@ class ErRDED(Er):
                             if self._rded_replay_transform is not None:
                                 mix_inputs = apply_transform(mix_inputs, transform=self._rded_replay_transform)
 
-                            if self._rded_debug and not teacher_probe_done and len(pin_batch) >= 2:
-                                try:
-                                    probe_y = pin_batch[1].to(device)
-                                    with torch.no_grad():
-                                        logits_rded = teacher(mix_inputs)
-                                        if self._tinyimg_cur_to_rded is not None and logits_rded.dim() == 2 and logits_rded.size(1) == 200:
-                                            cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
-                                            cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
-                                            rded_ids = cur_to_rded[cur_ids]
-                                            logits_sub = logits_rded.index_select(1, rded_ids)
-                                            pred_sub = logits_sub.argmax(dim=1)
-                                            pred_cur = cur_ids[pred_sub]
-                                            acc = float((pred_cur == probe_y).float().mean().item())
-
-                                            full_pred_rded = logits_rded.argmax(dim=1)
-                                            in_subset = torch.isin(full_pred_rded, rded_ids).float().mean().item()
-                                            print(f"[DBG MAP] teacher_full_top1_in_subset={in_subset*100:.2f}%")
-
-                                            rded_to_cur = torch.full((200,), -1, device=device, dtype=torch.long)
-                                            rded_to_cur[rded_ids] = cur_ids
-
-                                            full_pred_cur = rded_to_cur[full_pred_rded]
-                                            mask = full_pred_cur >= 0
-                                            acc_full = ((full_pred_cur[mask] == probe_y[mask]).float().mean().item() if mask.any() else float("nan"))
-                                            print(f"[DBG MAP] teacher_full_top1_acc_on_subset={acc_full*100:.2f}% (only where top1 in subset)")
-
-                                            print(
-                                                "[ErRDED-DEBUG] teacher vs replay labels (mapped):",
-                                                f"acc={acc*100.0:.2f}%",
-                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
-                                                f"pred_min/max=({int(pred_cur.min())},{int(pred_cur.max())})",
-                                            )
-                                        else:
-                                            pred_raw = logits_rded.argmax(dim=1)
-                                            acc = float((pred_raw == probe_y).float().mean().item())
-                                            print(
-                                                "[ErRDED-DEBUG] teacher vs replay labels (raw):",
-                                                f"acc={acc*100.0:.2f}%",
-                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
-                                                f"pred_min/max=({int(pred_raw.min())},{int(pred_raw.max())})",
-                                            )
-
-                                except Exception as e:
-                                    print(f"[ErRDED-DEBUG] KD teacher top1 probe failed: {e}")
-                                teacher_probe_done = True
-
                             mix_inputs = self._mix_aug(mix_inputs)
 
                             self.opt.zero_grad(set_to_none=True)
@@ -990,9 +1013,12 @@ class ErRDED(Er):
             self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
 
         loss_out = ce_loss.detach()
+        if raw_ce is not None:
+            loss_out = loss_out + raw_ce.detach()
         if kd_loss_mean is not None:
             loss_out = loss_out + float(self._kd_loss_weight) * kd_loss_mean
         return float(loss_out.item())
+
 
     def _mix_aug(self, images: torch.Tensor) -> torch.Tensor:
         """
