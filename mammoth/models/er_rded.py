@@ -562,11 +562,7 @@ class ErRDED(Er):
             "cifar10": 10,
             "cifar100": 100,
             "tinyimagenet": 200,
-            "imagenet-10": 10,
-            "imagenet-nette": 10,
-            "imagenet-woof": 10,
-            "imagenet-100": 100,
-            "imagenet-1k": 1000,
+            "imagenet-r": 200,
         }
         nclass = int(dataset_nclass.get(dataset_key, 100))
         classes = list(range(nclass))
