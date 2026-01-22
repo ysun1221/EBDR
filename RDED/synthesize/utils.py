@@ -290,6 +290,7 @@ def load_model(model_name="resnet18", dataset="cifar10", pretrained=True, classe
             "tinyimagenet",
             "cifar10",
             "cifar100",
+            "imagenet-r"
         ]:
             ckpt_candidates = [
                 f"./data/pretrain_models/{dataset}_{model_name}.pth",

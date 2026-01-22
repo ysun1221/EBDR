@@ -115,10 +115,7 @@ def distill_dataset(
     device: str = "cuda",
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    RDED synthesis only (official pipeline) using temporary ImageFolder input.
-    Returns distilled images and labels as tensors.
-    """
+
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     print(f"[RDED-API] distill_dataset entry device={device} per_class={per_class}")
     if device.type != "cuda":
@@ -163,12 +160,7 @@ def distill_dataset(
         "cifar10": 10,
         "cifar100": 100,
         "tinyimagenet": 200,
-        "imagenet-10": 10,
-        "imagenet-nette": 10,
-        "imagenet-woof": 10,
-        "imagenet-100": 100,
-        "imagenet-1k": 1000,
-        "imagenet1k": 1000,
+        "imagenet-r": 200,
     }
     full_nclass = int(kwargs.get("nclass") or dataset_nclass.get(dataset_key, 0))
     if full_nclass <= 0:

@@ -9,9 +9,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as tv_transforms
-import torchvision
-from torchvision.utils import save_image
-
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RDED_DIR = os.path.join(PROJECT_ROOT, "RDED")
@@ -116,6 +113,10 @@ class ErRDED(Er):
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+
+        g.add_argument("--kd_replay_mode", type=str, default="sample", choices=["sample", "sweep"])
+        g.add_argument("--kd_k_batches", type=int, default=1)
+
         g.add_argument("--rded_gather_limit", type=int, default=None)
         g.add_argument("--rded_root", type=str, required=True)
         g.add_argument("--rded_bridge_rel", type=str, default="scripts/rded_bridge.py")
@@ -126,29 +127,45 @@ class ErRDED(Er):
         g.add_argument("--rded_seed", type=int, default=1)
         g.add_argument("--rded_gather_bs", type=int, default=256)
         g.add_argument("--rded_gather_workers", type=int, default=0)
-        g.add_argument("--rded_factor", type=int, default=2, help="RDED mix grid factor (affects distillation + replay aug).")
-        g.add_argument("--rded_num_crop", type=int, default=5, help="RDED multi-crop count during distillation.")
-        g.add_argument("--rded_mipc", type=int, default=600, help="RDED candidates-per-class (mipc) during distillation.")
-        g.add_argument("--rded_input_size", type=int, default=32, help="Input size used by RDED (e.g., 32 for CIFAR).")
-        g.add_argument("--rded_max_scale_crops", type=float, default=1.0, help="Max scale for RDED replay RandomResizedCrop.")
-        g.add_argument("--rded_arch_name", type=str, default=None, help="(Legacy) Teacher arch for RDED distillation (e.g., resnet18_modified).")
+        g.add_argument("--rded_factor", type=int, default=2)
+        g.add_argument("--rded_num_crop", type=int, default=5)
+        g.add_argument("--rded_mipc", type=int, default=600)
+        g.add_argument("--rded_input_size", type=int, default=32)
+        g.add_argument("--rded_max_scale_crops", type=float, default=1.0)
+        g.add_argument("--rded_arch_name", type=str, default=None)
         g.add_argument("--teacher_ckpt", type=str, default=None)
         g.add_argument("--rded_identity", action="store_true")
         g.add_argument("--rded_debug", action="store_true")
-        g.add_argument("--kd_replay", type=int, default=0, help="Enable RDED-style reconstructed label KD during replay.")
-        g.add_argument("--kd_on_replay_only", type=int, default=1, help="Apply KD only on replay samples (1) or all (0).")
-        g.add_argument("--kd_temperature", type=float, default=20.0, help="Temperature for KD softmax/log-softmax.")
+        g.add_argument("--kd_replay", type=int, default=0)
+        g.add_argument("--kd_on_replay_only", type=int, default=1)
+        g.add_argument("--kd_temperature", type=float, default=20.0)
         g.add_argument("--kd_mix_type", type=str, default="cutmix", choices=["mixup", "cutmix", "none"])
-        g.add_argument("--kd_mixup", type=float, default=0.8, help="Mixup alpha.")
-        g.add_argument("--kd_cutmix", type=float, default=1.0, help="Cutmix alpha.")
-        g.add_argument("--kd_loss_weight", type=float, default=1.0, help="Weight for KD loss when combining with CE.")
-        g.add_argument("--kd_shuffle_patches", type=int, default=0, help="If >0, apply ShufflePatches with this factor before mix_aug.")
-        g.add_argument("--rded_store_raw_replay", type=int, default=0, help="If 1, also store raw stream samples in the (unprotected) buffer.")
-        g.add_argument("--rded_replay_steps", type=int, default=1, help="Number of KD minibatches on protected (distilled) replay per observe() step.")
-        g.add_argument("--rded_replay_bs", type=int, default=0, help="Batch size for KD replay; 0 uses minibatch_size.")
-        g.add_argument("--rded_teacher_arch", type=str, default=None, help="Teacher arch to use for KD if --teacher_ckpt is not provided (e.g., resnet18_modified).")
-        g.add_argument("--rded_teacher_dataset", type=str, default="cifar100", help="Dataset key for teacher loader (e.g., cifar100, cifar10, tinyimagenet).")
-        g.add_argument("--rded_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->RDED label mapping from teacher.")
+        g.add_argument("--kd_mixup", type=float, default=0.8)
+        g.add_argument("--kd_cutmix", type=float, default=1.0)
+        g.add_argument("--kd_loss_weight", type=float, default=1.0)
+        g.add_argument("--kd_shuffle_patches", type=int, default=0)
+        g.add_argument("--rded_store_raw_replay", type=int, default=0)
+        g.add_argument("--rded_replay_steps", type=int, default=1)
+        g.add_argument("--rded_replay_bs", type=int, default=0)
+        g.add_argument("--rded_teacher_arch", type=str, default=None)
+        g.add_argument("--rded_teacher_dataset", type=str, default="cifar100")
+        g.add_argument("--rded_tinyimg_map_k", type=int, default=32)
+        g.add_argument(
+            "--kd_region_kd",
+            type=int,
+            default=0
+        )
+        g.add_argument(
+            "--kd_region_resize",
+            type=int,
+            default=1
+        )
+        g.add_argument(
+            "--kd_region_sum",
+            type=int,
+            default=0
+        )
+
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
@@ -169,6 +186,14 @@ class ErRDED(Er):
                 sample_selection_strategy=strategy,
                 **extra,
             )
+
+        self._kd_region_kd = bool(int(getattr(args, "kd_region_kd", 0)))
+        self._kd_region_resize = bool(int(getattr(args, "kd_region_resize", 1)))
+        self._kd_region_sum = bool(int(getattr(args, "kd_region_sum", 0)))
+
+        self._kd_replay_mode = str(getattr(args, "kd_replay_mode", "sample"))
+        self._kd_k_batches = int(getattr(args, "kd_k_batches", 1))
+
 
         self._rded_per_class = int(args.rded_per_class)
         self._rded_identity = bool(getattr(args, "rded_identity", False))
@@ -319,10 +344,7 @@ class ErRDED(Er):
             return x, y
 
     def _ensure_tinyimg_mapping(self, dataset: Dataset, device: torch.device, target_labels: List[int]) -> None:
-        """
-        Infers missing current->RDED TinyImageNet class id mapping by running the RDED teacher
-        on real samples for those classes. This avoids relying on a brittle static permutation.
-        """
+
         if self._tinyimg_cur_to_rded is None or self._tinyimg_rded_to_cur is None:
             return
 
@@ -611,6 +633,26 @@ class ErRDED(Er):
                 self._teacher_model = self._teacher_model.to(device)
         return self._teacher_model
 
+
+    @staticmethod
+    def _split_grid_regions(x: torch.Tensor, factor: int) -> torch.Tensor:
+        assert x.dim() == 4, f"Expected [B,C,H,W], got {tuple(x.shape)}"
+        B, C, H, W = x.shape
+        factor = max(1, int(factor))
+
+        th = H // factor
+        tw = W // factor
+        Hc = th * factor
+        Wc = tw * factor
+        x = x[:, :, :Hc, :Wc]
+
+        tiles = x.unfold(2, th, th).unfold(3, tw, tw)  # [B,C,f,f,th,tw]
+        tiles = tiles.permute(0, 2, 3, 1, 4, 5).contiguous()  # [B,f,f,C,th,tw]
+        tiles = tiles.view(B * factor * factor, C, th, tw)
+        return tiles
+
+
+
     def _compute_kd_loss(
         self,
         mix_inputs: torch.Tensor,
@@ -624,29 +666,61 @@ class ErRDED(Er):
                 print("[ErRDED-DEBUG] KD enabled but no teacher model available; skipping KD step.")
             return None
 
+        T = float(temperature)
+        factor = max(1, int(self._rded_factor))
+
+        if self._kd_region_kd and factor > 1:
+            B, C, H, W = mix_inputs.shape
+            tiles = self._split_grid_regions(mix_inputs, factor=factor)  # [B*M, C, h, w]
+            M = factor * factor
+
+            if self._kd_region_resize:
+                tiles_in = F.interpolate(tiles, size=(H, W), mode="bilinear", align_corners=False)
+            else:
+                tiles_in = tiles
+
+            student_logits = self.net(tiles_in)
+
+            with torch.no_grad():
+                teacher_logits = teacher(tiles_in)
+
+            if (
+                self._tinyimg_cur_to_rded is not None
+                and teacher_logits.dim() == 2
+                and teacher_logits.size(1) == 200
+                and student_logits.dim() == 2
+                and student_logits.size(1) >= 200
+            ):
+                cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
+                cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
+
+                if cur_ids.numel() == 0:
+                    if self._rded_debug:
+                        print("[ErRDED-DEBUG] KD: tinyimg mapping not ready; skipping KD step.")
+                    return None
+
+                rded_ids = cur_to_rded[cur_ids]
+                teacher_sub = teacher_logits.index_select(1, rded_ids)
+                student_sub = student_logits.index_select(1, cur_ids)
+
+                soft_t = F.softmax(teacher_sub / T, dim=1)
+                log_s = F.log_softmax(student_sub / T, dim=1)
+                kd_loss = self._kd_criterion(log_s, soft_t) * (T * T)
+            else:
+                soft_t = F.softmax(teacher_logits / T, dim=1)
+                log_s = F.log_softmax(student_logits / T, dim=1)
+                kd_loss = self._kd_criterion(log_s, soft_t) * (T * T)
+
+            if self._kd_region_sum:
+                kd_loss = kd_loss * float(M)
+
+            if self._rded_debug:
+                print(f"[ErRDED-DEBUG] REGION-KD: factor={factor} regions={M} tiles_in={tuple(tiles_in.shape)} loss={float(kd_loss.item()):.6f}")
+
+            return kd_loss
+
         student_logits = self.net(mix_inputs)
         with torch.no_grad():
-            if self._rded_debug:
-                mi = mix_inputs.detach()
-                if not mi.dtype.is_floating_point:
-                    mi = mi.float()
-                try:
-                    mi_min = float(mi.min())
-                    mi_max = float(mi.max())
-                    mi_mean = float(mi.mean())
-                    mi_std = float(mi.std(unbiased=False))
-                except Exception:
-                    mi_min = mi_max = mi_mean = mi_std = float("nan")
-                print(
-                    "[ErRDED-DEBUG] KD teacher inputs:",
-                    f"shape={tuple(mix_inputs.shape)}",
-                    f"dtype={mix_inputs.dtype}",
-                    f"device={mix_inputs.device}",
-                    f"min={mi_min:.5f}",
-                    f"max={mi_max:.5f}",
-                    f"mean={mi_mean:.5f}",
-                    f"std={mi_std:.5f}",
-                )
             teacher_logits = teacher(mix_inputs)
 
         if (
@@ -662,21 +736,17 @@ class ErRDED(Er):
                 rded_ids = cur_to_rded[cur_ids]
                 teacher_sub = teacher_logits.index_select(1, rded_ids)
                 student_sub = student_logits.index_select(1, cur_ids)
-                soft_mix_label = F.softmax(teacher_sub / temperature, dim=1)
-                soft_pred_mix_label = F.log_softmax(student_sub / temperature, dim=1)
-                kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
+                soft_mix_label = F.softmax(teacher_sub / T, dim=1)
+                soft_pred_mix_label = F.log_softmax(student_sub / T, dim=1)
+                kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (T * T)
             else:
                 if self._rded_debug:
                     print("[ErRDED-DEBUG] KD: tinyimg mapping not ready; skipping KD step.")
                 return None
         else:
-            soft_mix_label = F.softmax(teacher_logits / temperature, dim=1)
-            soft_pred_mix_label = F.log_softmax(student_logits / temperature, dim=1)
-            kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
-
-        if self._rded_debug:
-            sums = soft_mix_label.sum(dim=1)
-            print(f"[ErRDED-DEBUG] KD soft labels: shape={tuple(soft_mix_label.shape)} min={float(soft_mix_label.min()):.4f} max={float(soft_mix_label.max()):.4f} sum_mean={float(sums.mean()):.4f}")
+            soft_mix_label = F.softmax(teacher_logits / T, dim=1)
+            soft_pred_mix_label = F.log_softmax(student_logits / T, dim=1)
+            kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (T * T)
 
         return kd_loss
 
@@ -865,6 +935,7 @@ class ErRDED(Er):
         xs_add = xs_add[perm]
         ys_add = ys_add[perm]
 
+
         self.buffer.add_data_protected(examples=xs_add, labels=ys_add)
         wrote = min(xs_add.shape[0], target_protected - current_filled)
 
@@ -929,21 +1000,20 @@ class ErRDED(Er):
                     print(f"[DBG STREAM_TEACHER] acc={acc*100:.2f}% y_minmax=({int(real_labels.min())},{int(real_labels.max())}) "
                         f"pred_minmax=({int(pred_cur.min())},{int(pred_cur.max())})")
 
-        #ce step
         self.opt.zero_grad(set_to_none=True)
 
         outputs_real = self.net(real_inputs)
         ce_loss = self.loss(outputs_real, real_labels)
 
         total_loss = ce_loss
-        raw_ce = None
+        raw_ce = None 
 
         if self._store_raw_replay:
             if isinstance(self.buffer, ProtectedBuffer):
                 raw_batch = self.buffer.get_data_unprotected(
                     size=int(self._rded_replay_bs),
                     transform=self.transform,
-                    device=device, 
+                    device=device,
                 )
             else:
                 raw_batch = self.buffer.get_data(
@@ -965,29 +1035,39 @@ class ErRDED(Er):
         total_loss.backward()
         self.opt.step()
 
+
+        # replay kd step
         kd_loss_mean = None
         if self._kd_enabled and hasattr(self.buffer, "get_data_by_index") and not self.buffer.is_empty():
             teacher = self._get_teacher_model(device)
             if teacher is not None and int(self._rded_replay_steps) > 0:
                 steps = int(self._rded_replay_steps)
+
                 bs = int(self._rded_replay_bs) if int(self._rded_replay_bs) > 0 else int(self.args.minibatch_size)
+                bs = max(1, int(bs))
+
+                kd_k_batches = int(getattr(self.args, "kd_k_batches", -1))
+
                 kd_losses: List[torch.Tensor] = []
-                teacher_probe_done = False
-                prot_filled = min(getattr(self.buffer, "_protected_filled", 0), getattr(self.buffer, "protected_size", 0))
-                if prot_filled > 0:
-                    bs = max(1, int(bs))
-                    idx_all = torch.arange(prot_filled)
+
+                prot_filled = min(getattr(self.buffer, "_protected_filled", 0),
+                                getattr(self.buffer, "protected_size", 0))
+
+                if prot_filled > 0 and kd_k_batches != 0:
+                    full_batches = (prot_filled + bs - 1) // bs
+
                     for _ in range(steps):
-                        if prot_filled > 1:
-                            idx_pass = idx_all[torch.randperm(prot_filled)]
-                        else:
-                            idx_pass = idx_all
-                        for start in range(0, prot_filled, bs):
-                            idx = idx_pass[start:start + bs]
-                            if idx.numel() == 0:
-                                continue
+                        n_batches = full_batches if kd_k_batches < 0 else min(kd_k_batches, full_batches)
+
+                        for _b in range(n_batches):
+                            if prot_filled <= bs:
+                                idx = torch.arange(prot_filled)
+                            else:
+                                idx = torch.randperm(prot_filled)[:bs]
+
                             pin_batch = self.buffer.get_data_by_index(idx.tolist(), transform=None, device=device)
                             mix_inputs = pin_batch[0]
+
                             if self._rded_replay_transform is not None:
                                 mix_inputs = apply_transform(mix_inputs, transform=self._rded_replay_transform)
 
@@ -997,15 +1077,22 @@ class ErRDED(Er):
                             kd_step = self._compute_kd_loss(mix_inputs, self._kd_temperature, teacher=teacher)
                             if kd_step is None:
                                 break
-                            (self._kd_loss_weight * kd_step).backward()
+
+                            (float(self._kd_loss_weight) * kd_step).backward()
                             self.opt.step()
+
                             kd_losses.append(kd_step.detach())
 
                 if kd_losses:
                     kd_loss_mean = torch.stack(kd_losses).mean()
 
         if self._store_raw_replay:
-            self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
+            raw = not_aug_inputs
+            if raw.shape[-1] != self._rded_input_size:
+                raw = F.interpolate(raw.float(), size=(self._rded_input_size, self._rded_input_size),
+                                    mode="bilinear", align_corners=False)
+            self.buffer.add_data(examples=raw, labels=real_labels[:real_batch_size])
+
 
         loss_out = ce_loss.detach()
         if raw_ce is not None:
@@ -1016,9 +1103,6 @@ class ErRDED(Er):
 
 
     def _mix_aug(self, images: torch.Tensor) -> torch.Tensor:
-        """
-        Device-safe implementation of RDED-style mix augmentation
-        """
         mix_type = getattr(self._kd_mix_cfg, "mix_type", None)
         if mix_type is None or mix_type == "none":
             return images
