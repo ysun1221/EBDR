@@ -7,7 +7,6 @@ from torch.utils.data import DataLoader, TensorDataset, IterableDataset
 from pathlib import Path
 
 class RDEDDistiller:
-
     def __init__(self, cfg: Dict[str, Any], backend: Optional[Callable] = None,
                  gather_bs: Optional[int] = None, rded_root: Optional[str]=None, main_py_rel: str="main.py"):
         self.cfg = dict(cfg or {})
@@ -24,7 +23,6 @@ class RDEDDistiller:
                     if ep not in sys.path:
                         sys.path.insert(0, ep)
         self.backend = backend or self._resolve_backend()
-
 
     def distill(self, dataset, per_class, device: Optional[str]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -159,11 +157,6 @@ class RDEDDistiller:
 
     def _identity_distill(self, x: torch.Tensor, y: torch.Tensor, per_class: int,
                            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Debug/ablation path: skip any RDED backend and just subsample real images
-        to hit the per-class target. This should behave like a plain ER-style buffer
-        refill and is useful to isolate adapter/loader bugs.
-        """
         classes = torch.unique(y).tolist()
         g = torch.Generator(device=device).manual_seed(int(self.cfg.get("seed", 1)))
         out_x, out_y = [], []

@@ -53,7 +53,6 @@ def init_images_cuda(args, model, device: torch.device):
 
     for c, (images, labels) in enumerate(tqdm(train_loader)):
 
-        #debug
         if c == 0:
             print("[DBG DISTILL LOADER] images.shape=", tuple(images.shape),
                 "labels min/max=", int(labels.min()), int(labels.max()),
@@ -62,8 +61,8 @@ def init_images_cuda(args, model, device: torch.device):
             print("[DBG DISTILL LOADER] stats min/max/mean/std=",
                 float(t.min()), float(t.max()), float(t.mean()), float(t.std(unbiased=False)))
 
-            probe = t[:8].to(device, non_blocking=True)
-            probe = pad(probe, args.input_size)    
+            probe = t[:8].to(device, non_blocking=True) 
+            probe = pad(probe, args.input_size)
             with torch.no_grad():
                 out = model(probe)
             print("[DBG TEACHER OUT] logits.shape=", tuple(out.shape),
