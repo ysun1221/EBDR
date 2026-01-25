@@ -104,9 +104,14 @@ class ErRDED(Er):
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+        g.add_argument("--use_slow_learner", type=int, default=0)
+
         g.add_argument("--kd_region_kd", type=int, default=1)
         g.add_argument("--kd_region_resize", type=int, default=1)
         g.add_argument("--kd_region_sum", type=int, default=1)
+
+        g.add_argument("--sl_lr_rps", type=float, default=1e-4, help="Slow learner LR for representation (backbone).")
+        g.add_argument("--sl_lr_cls", type=float, default=1e-2, help="Slow learner LR for classifier head.")
 
 
         g.add_argument("--kd_k_batches", type=int, default=-1)
@@ -256,6 +261,39 @@ class ErRDED(Er):
             main_py_rel=args.rded_bridge_rel,
             backend=None,
         )
+
+    def get_optimizer(self):
+        use_sl = bool(int(getattr(self.args, "use_slow_learner", 0)))
+        backbone_name = str(getattr(self.args, "backbone", "")).lower()
+        if (not use_sl) or (backbone_name != "vit"):
+            return super().get_optimizer()
+
+        alpha = float(getattr(self.args, "sl_lr_rps", 1e-4))
+        beta  = float(getattr(self.args, "sl_lr_cls", 1e-2))
+
+        rps_params, head_params = [], []
+        for name, p in self.net.named_parameters():
+            if not p.requires_grad:
+                continue
+            if "head" in name.lower():
+                head_params.append(p)
+            else:
+                rps_params.append(p)
+
+        mom = float(getattr(self.args, "optim_mom", 0.0))
+        wd  = float(getattr(self.args, "optim_wd", 0.0))
+
+        if len(head_params) == 0 or len(rps_params) == 0:
+            return torch.optim.SGD(self.net.parameters(), lr=beta, momentum=mom, weight_decay=wd)
+
+        return torch.optim.SGD(
+            [{"params": rps_params, "lr": alpha},
+            {"params": head_params, "lr": beta}],
+            momentum=mom,
+            weight_decay=wd,
+        )
+
+
 
     class _XYDataset(Dataset):
         def __init__(self, base):
@@ -877,6 +915,10 @@ class ErRDED(Er):
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
         kwargs.pop("task_id", None)
+        if not hasattr(self, "_printed_sl_lrs"):
+            self._printed_sl_lrs = True
+            print("[SLCA] LRs:", [pg["lr"] for pg in self.opt.param_groups])
+
 
         device = self._get_device()
         real_inputs, real_labels = inputs, labels
