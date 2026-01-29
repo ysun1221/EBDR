@@ -104,6 +104,11 @@ class ErRDED(Er):
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+        g.add_argument("--ca_epochs", type=int, default=5)
+        g.add_argument("--ca_with_logit_norm", type=float, default=0.1)
+
+        g.add_argument("--use_ca", type=int, default=0)
+
         g.add_argument("--use_slow_learner", type=int, default=0)
 
         g.add_argument("--kd_region_kd", type=int, default=1)
@@ -275,7 +280,8 @@ class ErRDED(Er):
         for name, p in self.net.named_parameters():
             if not p.requires_grad:
                 continue
-            if "head" in name.lower():
+            lname = name.lower()
+            if ("head" in lname) or ("fc" in lname) or ("classifier" in lname):
                 head_params.append(p)
             else:
                 rps_params.append(p)
@@ -655,6 +661,18 @@ class ErRDED(Er):
         T = float(temperature)
         factor = max(1, int(self._rded_factor))
 
+        seen = None
+        try:
+            if hasattr(self.dataset, "get_offsets"):
+                _, end_c = self.dataset.get_offsets(getattr(self, "current_task", 0))
+                seen = int(end_c)
+        except Exception:
+            seen = None
+
+        if seen is None:
+            seen = (int(getattr(self, "current_task", 0)) + 1) * 10
+
+        idx = torch.arange(seen, device=device)
 
         if self._kd_region_kd and factor > 1:
             B, C, H, W = mix_inputs.shape
@@ -670,6 +688,9 @@ class ErRDED(Er):
             with torch.no_grad():
                 teacher_logits = teacher(tiles_in)
 
+            teacher_logits = teacher_logits.index_select(1, idx)
+            student_logits = student_logits.index_select(1, idx)
+
             soft_t = F.softmax(teacher_logits / T, dim=1)
             log_s = F.log_softmax(student_logits / T, dim=1)
             kd = self._kd_criterion(log_s, soft_t) * (T * T)
@@ -679,24 +700,42 @@ class ErRDED(Er):
 
             if self._rded_debug:
                 sums = soft_t.sum(dim=1)
-                print(f"[ErRDED-DEBUG] REGION KD soft labels: tiles={tuple(tiles_in.shape)} "
-                    f"min={float(soft_t.min()):.4f} max={float(soft_t.max()):.4f} sum_mean={float(sums.mean()):.4f} "
-                    f"M={M} kd={float(kd.detach().cpu()):.4f}")
+                print(
+                    f"[ErRDED-DEBUG] REGION KD soft labels: tiles={tuple(tiles_in.shape)} "
+                    f"seen={seen} shape={tuple(soft_t.shape)} "
+                    f"min={float(soft_t.min()):.4f} max={float(soft_t.max()):.4f} "
+                    f"sum_mean={float(sums.mean()):.4f} M={M} kd={float(kd.detach().cpu()):.4f}"
+                )
             return kd
 
         student_logits = self.net(mix_inputs)
         with torch.no_grad():
             teacher_logits = teacher(mix_inputs)
 
+        teacher_logits = teacher_logits.index_select(1, idx)
+        student_logits = student_logits.index_select(1, idx)
+
         soft_t = F.softmax(teacher_logits / T, dim=1)
         log_s = F.log_softmax(student_logits / T, dim=1)
         kd_loss = self._kd_criterion(log_s, soft_t) * (T * T)
 
-        if self._rded_debug:
-            sums = soft_t.sum(dim=1)
-            print(f"[ErRDED-DEBUG] KD soft labels: shape={tuple(soft_t.shape)} "
-                f"min={float(soft_t.min()):.4f} max={float(soft_t.max()):.4f} sum_mean={float(sums.mean()):.4f}")
+        #sums = soft_t.sum(dim=1)
+        #print(
+        #    f"[ErRDED-DEBUG] KD soft labels: seen={seen} shape={tuple(soft_t.shape)} "
+        #    f"min={float(soft_t.min()):.4f} max={float(soft_t.max()):.4f} sum_mean={float(sums.mean()):.4f}"
+        #)
         return kd_loss
+
+    def _maybe_build_slca_scheduler(self, optimizer):
+        milestones = getattr(self.args, "lr_milestones", None)
+        gamma = float(getattr(self.args, "sched_multistep_lr_gamma", 0.1))
+
+        if milestones is None or (isinstance(milestones, (list, tuple)) and len(milestones) == 0):
+            milestones = [40]
+        milestones = [int(m) for m in milestones]
+
+        return torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=gamma)
+
 
     def begin_task(self, dataset):
         if getattr(self, "_rded_debug", False):
@@ -706,6 +745,14 @@ class ErRDED(Er):
             super().begin_task(dataset)
         except Exception:
             pass
+
+        use_sl = bool(int(getattr(self.args, "use_slow_learner", 0)))
+        is_vit = (str(getattr(self.args, "backbone", "")).lower() == "vit")
+        if use_sl and is_vit:
+            self.custom_scheduler = self._maybe_build_slca_scheduler(self.opt)
+        else:
+            self.custom_scheduler = None
+
 
         if self._tinyimg_cur_to_rded is None:
             return
@@ -884,6 +931,7 @@ class ErRDED(Er):
         ys_add = ys_add[perm]
 
         self.buffer.add_data_protected(examples=xs_add, labels=ys_add)
+        self._classifier_alignment_on_protected(device)
         wrote = min(xs_add.shape[0], target_protected - current_filled)
 
         class_ids = torch.unique(ys_add).tolist()
@@ -1069,6 +1117,83 @@ class ErRDED(Er):
         if kd_loss_mean is not None:
             loss_out = loss_out + float(self._kd_loss_weight) * kd_loss_mean
         return float(loss_out.item())
+
+
+    def _classifier_alignment_on_protected(self, device: torch.device):
+
+        use_ca = bool(int(getattr(self.args, "use_ca", 0)))
+        use_sl = bool(int(getattr(self.args, "use_slow_learner", 0)))
+        is_vit = (str(getattr(self.args, "backbone", "")).lower() == "vit")
+        if not (use_ca and use_sl and is_vit):
+            return
+
+        prot_filled = min(getattr(self.buffer, "_protected_filled", 0),
+                        getattr(self.buffer, "protected_size", 0))
+        if prot_filled <= 0:
+            return
+
+        ca_epochs = int(getattr(self.args, "ca_epochs", 5))
+        if ca_epochs <= 0:
+            return
+
+        tau = float(getattr(self.args, "ca_with_logit_norm", 0.0))
+        beta = float(getattr(self.args, "sl_lr_cls", 1e-2))
+        mom  = float(getattr(self.args, "optim_mom", 0.9))
+        wd   = float(getattr(self.args, "optim_wd", 0.0))
+
+        rps_params, head_params = [], []
+        for name, p in self.net.named_parameters():
+            if not p.requires_grad:
+                continue
+            lname = name.lower()
+            if ("head" in lname) or ("fc" in lname) or ("classifier" in lname):
+                head_params.append(p)
+            else:
+                rps_params.append(p)
+
+        if not head_params:
+            return
+
+        for p in rps_params:
+            p.requires_grad = False
+        for p in head_params:
+            p.requires_grad = True
+
+        opt = torch.optim.SGD(head_params, lr=beta, momentum=mom, weight_decay=wd)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=ca_epochs)
+
+        self.net.train()
+        bs = min(64, prot_filled)
+
+        for _ep in range(ca_epochs):
+            perm = torch.randperm(prot_filled, device=device)
+            for start in range(0, prot_filled, bs):
+                idx = perm[start:start + bs]
+                if idx.numel() == 0:
+                    continue
+
+                batch = self.buffer.get_data_by_index(idx.tolist(), transform=None, device=device)
+                x, y = batch[0], batch[1].long()
+
+                if self._rded_replay_transform is not None:
+                    x = apply_transform(x, transform=self._rded_replay_transform)
+
+                opt.zero_grad(set_to_none=True)
+                logits = self.net(x)
+
+                if tau > 0:
+                    logits = logits / (logits.norm(dim=1, keepdim=True) + 1e-6) / tau
+
+                loss = self.loss(logits, y)
+                loss.backward()
+                opt.step()
+
+            sched.step()
+
+        for p in rps_params:
+            p.requires_grad = True
+
+
 
 
     def _mix_aug(self, images: torch.Tensor) -> torch.Tensor:

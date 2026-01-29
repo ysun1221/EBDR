@@ -235,6 +235,8 @@ def add_initial_args(parser, strict=True) -> ArgumentParser:
     """
     Returns the initial parser for the arguments.
     """
+    parser.add_argument('--rho', type=float, default=0.05, help='LODE penalty weight.')
+
     parser.add_argument('--dataset', type=custom_str_underscore, required=strict,
                         choices=get_dataset_names(names_only=True),
                         help='Which dataset to perform experiments on.')
