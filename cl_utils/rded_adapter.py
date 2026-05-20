@@ -7,6 +7,11 @@ from torch.utils.data import DataLoader, TensorDataset, IterableDataset
 from pathlib import Path
 
 class RDEDDistiller:
+    # cfg: dict of rded hyperparameters
+    # backend: optional python callable implementing the rded entry point
+    # gather: optional override for the batch size when loading original dataset into memory
+    # rded root: optional absolute path to rded repo
+    # main py rel: relative path to main.py inside rded root
     def __init__(self, cfg: Dict[str, Any], backend: Optional[Callable] = None,
                  gather_bs: Optional[int] = None, rded_root: Optional[str]=None, main_py_rel: str="main.py"):
         self.cfg = dict(cfg or {})
@@ -24,14 +29,16 @@ class RDEDDistiller:
                         sys.path.insert(0, ep)
         self.backend = backend or self._resolve_backend()
 
-    def distill(self, dataset, per_class, device: Optional[str]=None) -> TensorDataset:
+    # distill dataset into small class balanced tensordataset
+    # dataset: any pytorch dataset, dataset[i] -> (image_tensor, label)
+    # per_class: target # of synthetic images per class
+    # device: cuda, cpu or none
+    # returns tensordataset(images, labels) on cpu, contiguous, ready for replay buffer
+    def distill(self, dataset, per_class, device: Optional[str]=None, teacher_model: Optional[torch.nn.Module]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
         x, y = self._gather(dataset, device)
         print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
-        print(f"[DBG GATHER] x stats: min={float(x.min()):.4f} max={float(x.max()):.4f} mean={float(x.mean()):.4f} std={float(x.std(unbiased=False)):.4f}")
-        print(f"[DBG GATHER] looks_imagenet_norm? {float(x.min()) < -0.5 and float(x.max()) > 1.5}")
-
 
         if bool(self.cfg.get("debug", False)):
             print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")
@@ -49,7 +56,7 @@ class RDEDDistiller:
                     x_min = x_max = x_mean = None
                 print(f"[RDED-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
             with torch.enable_grad():
-                x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+                x_s, y_s = self.backend(x, y, per_class, self.cfg, device, teacher_model=teacher_model)
             if bool(self.cfg.get("debug", False)):
                 try:
                     xs_min = float(x_s.min())
@@ -157,6 +164,11 @@ class RDEDDistiller:
 
     def _identity_distill(self, x: torch.Tensor, y: torch.Tensor, per_class: int,
                            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Debug/ablation path: skip any RDED backend and just subsample real images
+        to hit the per-class target. This should behave like a plain ER-style buffer
+        refill and is useful to isolate adapter/loader bugs.
+        """
         classes = torch.unique(y).tolist()
         g = torch.Generator(device=device).manual_seed(int(self.cfg.get("seed", 1)))
         out_x, out_y = [], []
@@ -337,7 +349,7 @@ class RDEDDistiller:
 
         
     def _wrap_backend(self, fn: Callable) -> Callable:
-        def call(x, y, per_class, cfg, device):
+        def call(x, y, per_class, cfg, device, teacher_model=None):
             print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
             for k in (
@@ -373,6 +385,7 @@ class RDEDDistiller:
                 augment=cfg.get("augment", True),
                 seed=cfg.get("seed", 1),
                 device=device,
+                teacher_model=teacher_model,
                 **extra,
             )
         return call
