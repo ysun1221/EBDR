@@ -1,0 +1,98 @@
+nohup: ignoring input
+======================================
+CIFAR100 RDED boost sweep started
+Thu May 28 05:03:50 AM EDT 2026
+zheshiyige-MS-7D31
+Thu May 28 05:03:50 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 560.35.03              Driver Version: 560.35.03      CUDA Version: 12.6     |
+|-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA RTX A6000               Off |   00000000:01:00.0 Off |                  Off |
+| 60%   74C    P5             58W /  300W |     241MiB /  49140MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+                                                                                         
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI        PID   Type   Process name                              GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A      1284      G   /usr/lib/xorg/Xorg                            215MiB |
+|    0   N/A  N/A      1401      G   /usr/bin/gnome-shell                            9MiB |
++-----------------------------------------------------------------------------------------+
+======================================
+
+======================================
+Starting experiment: cifar_A_crop_lr01
+Log file: logs/cifar100_boost/cifar_A_crop_lr01.log
+Thu May 28 05:03:51 AM EDT 2026
+======================================
+
+Finished experiment: cifar_A_crop_lr01
+Thu May 28 05:24:08 AM EDT 2026
+Final accuracy lines:
+Accuracy for 10 task(s): 	 [Class-IL]: 35.67 % 	 [Task-IL]: 73.61 %
+[INFO] 28-May-26 05:24:07 - Accuracy for 10 task(s): 	 [Class-IL]: 35.67 % 	 [Task-IL]: 73.61 %
+	Raw accuracy values: Class-IL [30.2, 29.099999999999998, 34.1, 23.599999999999998, 32.2, 35.3, 38.4, 37.5, 39.2, 57.099999999999994] | Task-IL [68.89999999999999, 67.2, 70.39999999999999, 69.8, 70.7, 71.39999999999999, 73.4, 76.7, 76.5, 91.10000000000001]
+[INFO] 28-May-26 05:24:07 - 	Raw accuracy values: Class-IL [30.2, 29.099999999999998, 34.1, 23.599999999999998, 32.2, 35.3, 38.4, 37.5, 39.2, 57.099999999999994] | Task-IL [68.89999999999999, 67.2, 70.39999999999999, 69.8, 70.7, 71.39999999999999, 73.4, 76.7, 76.5, 91.10000000000001]
+======================================
+
+======================================
+Starting experiment: cifar_B_factor2_composite
+Log file: logs/cifar100_boost/cifar_B_factor2_composite.log
+Thu May 28 05:24:08 AM EDT 2026
+======================================
+
+Finished experiment: cifar_B_factor2_composite
+Thu May 28 05:44:13 AM EDT 2026
+Final accuracy lines:
+Accuracy for 10 task(s): 	 [Class-IL]: 33.23 % 	 [Task-IL]: 77.49 %
+[INFO] 28-May-26 05:44:12 - Accuracy for 10 task(s): 	 [Class-IL]: 33.23 % 	 [Task-IL]: 77.49 %
+	Raw accuracy values: Class-IL [12.3, 22.2, 22.3, 19.2, 30.0, 33.2, 37.8, 35.699999999999996, 55.60000000000001, 64.0] | Task-IL [64.7, 70.89999999999999, 70.0, 75.2, 75.5, 78.9, 81.8, 81.39999999999999, 85.39999999999999, 91.10000000000001]
+[INFO] 28-May-26 05:44:12 - 	Raw accuracy values: Class-IL [12.3, 22.2, 22.3, 19.2, 30.0, 33.2, 37.8, 35.699999999999996, 55.60000000000001, 64.0] | Task-IL [64.7, 70.89999999999999, 70.0, 75.2, 75.5, 78.9, 81.8, 81.39999999999999, 85.39999999999999, 91.10000000000001]
+======================================
+
+======================================
+Starting experiment: cifar_C_raw_selected
+Log file: logs/cifar100_boost/cifar_C_raw_selected.log
+Thu May 28 05:44:13 AM EDT 2026
+======================================
+
+Finished experiment: cifar_C_raw_selected
+Thu May 28 06:04:05 AM EDT 2026
+Final accuracy lines:
+Accuracy for 10 task(s): 	 [Class-IL]: 44.9 % 	 [Task-IL]: 83.3 %
+[INFO] 28-May-26 06:04:04 - Accuracy for 10 task(s): 	 [Class-IL]: 44.9 % 	 [Task-IL]: 83.3 %
+	Raw accuracy values: Class-IL [47.699999999999996, 39.1, 46.300000000000004, 36.5, 46.2, 48.4, 46.7, 41.6, 54.1, 42.4] | Task-IL [81.0, 79.9, 81.6, 83.5, 80.30000000000001, 81.3, 83.1, 83.39999999999999, 86.5, 92.4]
+[INFO] 28-May-26 06:04:04 - 	Raw accuracy values: Class-IL [47.699999999999996, 39.1, 46.300000000000004, 36.5, 46.2, 48.4, 46.7, 41.6, 54.1, 42.4] | Task-IL [81.0, 79.9, 81.6, 83.5, 80.30000000000001, 81.3, 83.1, 83.39999999999999, 86.5, 92.4]
+======================================
+
+======================================
+All CIFAR100 boost experiments finished
+Thu May 28 06:04:05 AM EDT 2026
+Summary:
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [77.2, 60.099999999999994] | Task-IL [83.0, 83.39999999999999]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:47:23 - 	Raw accuracy values: Class-IL [77.2, 60.099999999999994] | Task-IL [83.0, 83.39999999999999]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [66.3, 61.0, 64.0] | Task-IL [82.5, 81.39999999999999, 87.3]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:49:27 - 	Raw accuracy values: Class-IL [66.3, 61.0, 64.0] | Task-IL [82.5, 81.39999999999999, 87.3]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [60.0, 54.0, 60.5, 58.9] | Task-IL [80.4, 80.4, 82.19999999999999, 86.6]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:51:31 - 	Raw accuracy values: Class-IL [60.0, 54.0, 60.5, 58.9] | Task-IL [80.4, 80.4, 82.19999999999999, 86.6]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [56.2, 49.1, 56.2, 54.0, 60.6] | Task-IL [80.60000000000001, 79.10000000000001, 82.5, 85.6, 87.0]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:53:36 - 	Raw accuracy values: Class-IL [56.2, 49.1, 56.2, 54.0, 60.6] | Task-IL [80.60000000000001, 79.10000000000001, 82.5, 85.6, 87.0]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [53.800000000000004, 44.2, 52.400000000000006, 51.300000000000004, 57.8, 55.2] | Task-IL [81.0, 80.10000000000001, 81.2, 84.2, 83.39999999999999, 86.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:55:41 - 	Raw accuracy values: Class-IL [53.800000000000004, 44.2, 52.400000000000006, 51.300000000000004, 57.8, 55.2] | Task-IL [81.0, 80.10000000000001, 81.2, 84.2, 83.39999999999999, 86.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [50.8, 42.0, 51.4, 47.5, 49.2, 52.0, 55.300000000000004] | Task-IL [81.3, 77.2, 80.4, 82.3, 80.2, 83.2, 87.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:57:46 - 	Raw accuracy values: Class-IL [50.8, 42.0, 51.4, 47.5, 49.2, 52.0, 55.300000000000004] | Task-IL [81.3, 77.2, 80.4, 82.3, 80.2, 83.2, 87.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [47.0, 40.400000000000006, 48.6, 44.0, 46.7, 51.0, 52.5, 45.800000000000004] | Task-IL [81.2, 77.10000000000001, 79.60000000000001, 81.8, 81.5, 83.0, 83.7, 86.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 05:59:52 - 	Raw accuracy values: Class-IL [47.0, 40.400000000000006, 48.6, 44.0, 46.7, 51.0, 52.5, 45.800000000000004] | Task-IL [81.2, 77.10000000000001, 79.60000000000001, 81.8, 81.5, 83.0, 83.7, 86.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [46.2, 38.6, 47.699999999999996, 38.5, 45.2, 49.6, 44.0, 42.0, 62.0] | Task-IL [82.1, 78.60000000000001, 80.0, 82.19999999999999, 80.10000000000001, 83.1, 83.1, 82.39999999999999, 88.8]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 06:01:58 - 	Raw accuracy values: Class-IL [46.2, 38.6, 47.699999999999996, 38.5, 45.2, 49.6, 44.0, 42.0, 62.0] | Task-IL [82.1, 78.60000000000001, 80.0, 82.19999999999999, 80.10000000000001, 83.1, 83.1, 82.39999999999999, 88.8]
+logs/cifar100_boost/cifar_C_raw_selected.log:Accuracy for 10 task(s): 	 [Class-IL]: 44.9 % 	 [Task-IL]: 83.3 %
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 06:04:04 - Accuracy for 10 task(s): 	 [Class-IL]: 44.9 % 	 [Task-IL]: 83.3 %
+logs/cifar100_boost/cifar_C_raw_selected.log:	Raw accuracy values: Class-IL [47.699999999999996, 39.1, 46.300000000000004, 36.5, 46.2, 48.4, 46.7, 41.6, 54.1, 42.4] | Task-IL [81.0, 79.9, 81.6, 83.5, 80.30000000000001, 81.3, 83.1, 83.39999999999999, 86.5, 92.4]
+logs/cifar100_boost/cifar_C_raw_selected.log:[INFO] 28-May-26 06:04:04 - 	Raw accuracy values: Class-IL [47.699999999999996, 39.1, 46.300000000000004, 36.5, 46.2, 48.4, 46.7, 41.6, 54.1, 42.4] | Task-IL [81.0, 79.9, 81.6, 83.5, 80.30000000000001, 81.3, 83.1, 83.39999999999999, 86.5, 92.4]
+======================================

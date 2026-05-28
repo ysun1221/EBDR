@@ -11,6 +11,7 @@ from PIL import Image
 from torchvision import transforms
 
 from .utils import load_model
+import torch.nn.functional as F
 
 from tqdm import tqdm
 from torchvision import transforms
@@ -74,19 +75,149 @@ class CpuLogitsWrapper(nn.Module):
         out = self.model(x)
         return out.detach().cpu()
 
-class CurrentTaskLogitWrapper(nn.Module):
 
-    def __init__(self, model: nn.Module, cls_list: list[int]):
+class SliceLogitsWrapper(nn.Module):
+    """Return logits only for the classes currently being distilled.
+
+    RDED ImageFolder labels are local to args.classes, so a current CL model
+    with full 100-way/200-way outputs must be sliced to the current class list
+    before selector() computes CE scores.
+    """
+
+    def __init__(self, model: nn.Module, classes):
         super().__init__()
         self.model = model
-        self.register_buffer("cls_idx", torch.tensor(cls_list, dtype=torch.long))
+        self.register_buffer("classes", torch.tensor([int(c) for c in classes], dtype=torch.long))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = self.model(x)
-        idx = self.cls_idx.to(device=logits.device)
-        if logits.dim() == 2 and logits.size(1) > int(idx.max().item()):
-            return logits.index_select(1, idx)
-        return logits
+    def forward(self, x):
+        out = self.model(x)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        if out.dim() == 2 and self.classes.numel() > 0:
+            idx = self.classes.to(device=out.device)
+            if int(idx.max().item()) < out.size(1):
+                out = out.index_select(1, idx)
+        return out
+
+def select_raw_images_by_rded_score(
+    x: torch.Tensor,
+    y_cpu: torch.Tensor,
+    cls_list,
+    model: nn.Module,
+    input_size: int,
+    num_crop: int,
+    factor: int,
+    mipc: int,
+    per_class: int,
+    seed: int,
+    device: torch.device,
+):
+    """
+    RDED-selected raw replay.
+
+    We use RDED-style MultiRandomCrop scoring to rank source images, but return
+    the original raw images instead of the selected crop/mixed image.
+
+    For each source image:
+      1. Generate num_crop RDED crops.
+      2. Score each crop with CE under the RDED/current teacher.
+      3. Use the best crop score as the image score.
+      4. Select top per_class source images.
+    """
+    model.eval()
+
+    x_cpu = x.detach().cpu()
+    y_cpu = y_cpu.detach().cpu().long()
+
+    crop_transform = transforms.Compose([
+        MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor),
+        normalize,
+    ])
+
+    g = torch.Generator().manual_seed(int(seed))
+
+    selected_x = []
+    selected_y = []
+
+    cls_to_local = {int(c): i for i, c in enumerate(cls_list)}
+
+    for c in cls_list:
+        c = int(c)
+        local_label = int(cls_to_local[c])
+
+        idx = (y_cpu == c).nonzero(as_tuple=True)[0]
+        if idx.numel() == 0:
+            continue
+
+        if idx.numel() < mipc:
+            reps = (mipc + idx.numel() - 1) // idx.numel()
+            idx = idx.repeat(reps)
+
+        perm = torch.randperm(idx.numel(), generator=g)[:mipc]
+        cand_idx = idx[perm]
+
+        scores = []
+        bs = 128
+
+        with torch.no_grad():
+            for st in range(0, cand_idx.numel(), bs):
+                ed = min(st + bs, cand_idx.numel())
+                ids = cand_idx[st:ed]
+
+                crop_batches = []
+                for id_val in ids.tolist():
+                    img = x_cpu[id_val]
+
+                    if not img.dtype.is_floating_point:
+                        img = img.float()
+                        if float(img.max()) > 1.5:
+                            img = img / 255.0
+
+                    crops = crop_transform(img)
+
+                    if crops.dim() == 3:
+                        crops = crops.unsqueeze(0)
+
+                    crop_batches.append(crops)
+
+                crops = torch.stack(crop_batches, dim=0)
+                b, k = crops.size(0), crops.size(1)
+
+                crops = crops.view(b * k, *crops.shape[2:]).to(device, non_blocking=True)
+
+                logits = model(crops)
+                if isinstance(logits, (tuple, list)):
+                    logits = logits[0]
+
+                targets = torch.full(
+                    (b * k,),
+                    local_label,
+                    dtype=torch.long,
+                    device=device,
+                )
+
+                ce = F.cross_entropy(logits, targets, reduction="none").view(b, k)
+
+                # RDED score = lower CE / higher confidence.
+                best_score = -ce.min(dim=1).values
+                scores.append(best_score.detach().cpu())
+
+        if not scores:
+            continue
+
+        scores = torch.cat(scores, dim=0)
+        order = torch.argsort(scores, descending=True)
+        take = order[:int(per_class)]
+
+        chosen = cand_idx[take]
+
+        selected_x.append(x_cpu[chosen])
+        selected_y.append(torch.full((chosen.numel(),), c, dtype=torch.long))
+
+    if not selected_x:
+        return x_cpu[:0], y_cpu[:0]
+
+    return torch.cat(selected_x, dim=0), torch.cat(selected_y, dim=0)
 
 
 def distill_dataset(
@@ -98,7 +229,6 @@ def distill_dataset(
     augment: bool = True,
     seed: int = 1,
     device: str = "cuda",
-    teacher_model: nn.Module | None = None,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
@@ -167,6 +297,9 @@ def distill_dataset(
         or "resnet18"
     )
 
+    cls_list = sorted(int(c) for c in classes)
+    teacher_model = kwargs.get("teacher_model", None)
+
     print(
         "[RDED-API] teacher config:",
         f"dataset={dataset_key}",
@@ -176,30 +309,26 @@ def distill_dataset(
         f"num_crop={num_crop}",
         f"factor={factor}",
         f"mipc={mipc}",
+        f"teacher_source={'current_model' if teacher_model is not None else 'pretrained'}",
     )
+
     if teacher_model is not None:
-        print("[RDED-API] using CURRENT CL model as RDED teacher/scorer")
-        teacher = teacher_model.to(device)
+        # Use the frozen current CL model passed by Mammoth for patch scoring.
+        # It already handles normalization; here we only slice full logits to
+        # the current class list so selector() receives local-class logits.
+        teacher = SliceLogitsWrapper(teacher_model, cls_list).to(device)
+        teacher.eval()
+    else:
+        teacher = load_model(
+            model_name=model_name,
+            dataset=dataset_key,
+            pretrained=True,
+            classes=full_classes,
+        )
+        teacher = nn.DataParallel(teacher).cuda()
         teacher.eval()
         for p in teacher.parameters():
             p.requires_grad = False
-    else:
-        if teacher_model is not None:
-            print("[RDED-API] using CURRENT CL model as RDED teacher/scorer")
-            teacher = teacher_model.to(device)
-            teacher.eval()
-        else:
-            print("[RDED-API] using PRETRAINED RDED teacher/scorer")
-            teacher = load_model(
-                model_name=model_name,
-                dataset=dataset_key,
-                pretrained=True,
-                classes=full_classes,
-            )
-            teacher = nn.DataParallel(teacher).cuda()
-            teacher.eval()
-            for p in teacher.parameters():
-                p.requires_grad = False
 
     from .main import init_images
     try:
@@ -220,35 +349,47 @@ def distill_dataset(
             img = img.clamp(0, 255).round().to(torch.uint8)
         return img.permute(1, 2, 0)
 
-    cls_list = sorted(int(c) for c in classes)
-
     teacher_use = teacher
+    if teacher_model is None and cls_list:
+        try:
+            model_obj = teacher_use.module if hasattr(teacher_use, "module") else teacher_use
+            if hasattr(model_obj, "fc") and isinstance(model_obj.fc, nn.Linear):
+                old = model_obj.fc
+                idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
+                new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
+                new.weight.data.copy_(old.weight.data.index_select(0, idx))
+                if old.bias is not None:
+                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
+                model_obj.fc = new
+            elif hasattr(model_obj, "classifier") and isinstance(model_obj.classifier, nn.Linear):
+                old = model_obj.classifier
+                idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
+                new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
+                new.weight.data.copy_(old.weight.data.index_select(0, idx))
+                if old.bias is not None:
+                    new.bias.data.copy_(old.bias.data.index_select(0, idx))
+                model_obj.classifier = new
+        except Exception:
+            teacher_use = teacher
 
-    if cls_list:
-        if teacher_model is not None:
-            teacher_use = CurrentTaskLogitWrapper(teacher, cls_list).to(device)
-            teacher_use.eval()
-        else:
-            try:
-                model_obj = teacher_use.module if hasattr(teacher_use, "module") else teacher_use
-                if hasattr(model_obj, "fc") and isinstance(model_obj.fc, nn.Linear):
-                    old = model_obj.fc
-                    idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
-                    new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
-                    new.weight.data.copy_(old.weight.data.index_select(0, idx))
-                    if old.bias is not None:
-                        new.bias.data.copy_(old.bias.data.index_select(0, idx))
-                    model_obj.fc = new
-                elif hasattr(model_obj, "classifier") and isinstance(model_obj.classifier, nn.Linear):
-                    old = model_obj.classifier
-                    idx = torch.tensor(cls_list, dtype=torch.long, device=old.weight.device)
-                    new = nn.Linear(old.in_features, len(cls_list), bias=old.bias is not None).to(old.weight.device)
-                    new.weight.data.copy_(old.weight.data.index_select(0, idx))
-                    if old.bias is not None:
-                        new.bias.data.copy_(old.bias.data.index_select(0, idx))
-                    model_obj.classifier = new
-            except Exception:
-                teacher_use = teacher
+    if bool(kwargs.get("return_raw_selected", False)):
+        print("[RDED-API] return_raw_selected=True: storing original raw images selected by RDED crop scores")
+
+        x_s, y_s = select_raw_images_by_rded_score(
+            x=x,
+            y_cpu=y_cpu,
+            cls_list=cls_list,
+            model=teacher_use,
+            input_size=input_size,
+            num_crop=num_crop,
+            factor=factor,
+            mipc=mipc,
+            per_class=per_class,
+            seed=seed,
+            device=device,
+        )
+
+        return x_s, y_s
 
     with TemporaryDirectory() as td:
         td = Path(td)

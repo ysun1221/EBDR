@@ -81,11 +81,16 @@ def evaluate(model: 'ContinualModel', dataset: 'ContinualDataset', last=False, r
                 else:
                     outputs = model(inputs)
 
+
             if return_loss:
                 loss = loss_fn(outputs, labels)
                 avg_loss += loss.item()
 
             _, pred = torch.max(outputs[:, :n_classes].data, 1)
+
+            if i == 0:
+                uniq, cnt = torch.unique(pred.detach().cpu(), return_counts=True)
+                print(f"[EVAL PRED DEBUG] eval_task={k} n_classes={n_classes} pred_counts={dict(zip(uniq.tolist(), cnt.tolist()))}")
             correct += torch.sum(pred == labels).item()
             total += labels.shape[0]
             i += 1

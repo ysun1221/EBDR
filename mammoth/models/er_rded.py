@@ -1,8 +1,8 @@
 from __future__ import annotations
 import os
 import sys
-from typing import Any, Dict, Optional, List
 import copy
+from typing import Any, Dict, Optional, List
 
 import numpy as np
 import torch
@@ -22,10 +22,7 @@ from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
 from utils.augmentations import apply_transform
 from validation.utils import ShufflePatches
-from synthesize.utils import load_model as rded_load_model
 from argparse import Namespace
-import torchvision.models as tv_models
-
 from cl_utils.rded_adapter import RDEDDistiller
 
 
@@ -104,6 +101,67 @@ class _LogitPermute(nn.Module):
         return x
 
 
+class _RDEDLogitBiasWrapper(nn.Module):
+    def __init__(self, model: nn.Module):
+        super().__init__()
+        self.model = model
+        self.register_buffer("logit_bias", torch.empty(0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(x)
+        if out.dim() == 2 and self.logit_bias.numel() == out.size(1):
+            out = out + self.logit_bias.to(device=out.device, dtype=out.dtype)
+        return out
+
+    def forward_unbiased(self, x: torch.Tensor) -> torch.Tensor:
+        return self.model(x)
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "features"):
+            return self.model.features(x)
+        return self.model(x)
+
+    def set_logit_bias(self, bias: torch.Tensor) -> None:
+        self.logit_bias = bias.detach().clone()
+
+
+
+
+class _CurrentModelRDEDScorer(nn.Module):
+
+    def __init__(self, model: nn.Module, dataset_mean=None, dataset_std=None, output_perm=None):
+        super().__init__()
+        self.model = model
+        self.register_buffer("im_mean", torch.tensor(_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer("im_std", torch.tensor(_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1))
+
+        if dataset_mean is not None and dataset_std is not None:
+            self.register_buffer("ds_mean", torch.tensor(dataset_mean, dtype=torch.float32).view(1, 3, 1, 1))
+            self.register_buffer("ds_std", torch.tensor(dataset_std, dtype=torch.float32).view(1, 3, 1, 1))
+        else:
+            self.ds_mean = None
+            self.ds_std = None
+
+        if output_perm is not None:
+            self.register_buffer("output_perm", output_perm.clone().long())
+        else:
+            self.output_perm = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 4 and x.size(1) == 3 and self.ds_mean is not None and self.ds_std is not None:
+            x_raw = x * self.im_std.to(device=x.device, dtype=x.dtype) + self.im_mean.to(device=x.device, dtype=x.dtype)
+            x = (x_raw - self.ds_mean.to(device=x.device, dtype=x.dtype)) / self.ds_std.to(device=x.device, dtype=x.dtype)
+
+        out = self.model(x)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+
+        # TinyImageNet: convert Mammoth logit order -> RDED logit order.
+        if self.output_perm is not None and out.dim() == 2 and out.size(1) == self.output_perm.numel():
+            out = out[:, self.output_perm.to(device=out.device)]
+
+        return out
+
 class ErRDED(Er):
     NAME = "er_rded"
 
@@ -111,6 +169,14 @@ class ErRDED(Er):
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+        g.add_argument("--rded_adaptive_quota", type=int, default=0)
+        g.add_argument("--rded_protected_budget", type=int, default=0)
+        g.add_argument(
+            "--rded_store_raw_selected",
+            type=int,
+            default=0,
+            help="If 1, use RDED crop scoring to select samples, but store the original raw images.",
+        )
         g.add_argument("--rded_gather_limit", type=int, default=None)
         g.add_argument("--rded_root", type=str, required=True)
         g.add_argument("--rded_bridge_rel", type=str, default="scripts/rded_bridge.py")
@@ -144,11 +210,46 @@ class ErRDED(Er):
         g.add_argument("--rded_teacher_arch", type=str, default=None, help="Teacher arch to use for KD if --teacher_ckpt is not provided (e.g., resnet18_modified).")
         g.add_argument("--rded_teacher_dataset", type=str, default="cifar100", help="Dataset key for teacher loader (e.g., cifar100, cifar10, tinyimagenet).")
         g.add_argument("--rded_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->RDED label mapping from teacher.")
+        g.add_argument(
+            "--rded_buffer_augment",
+            type=str,
+            default="ricap_patchmix",
+            choices=["none", "patchmix", "ricap", "ricap_patchmix", "soft_cutmix"],
+        )
+        g.add_argument("--rded_replay_ce_weight", type=float, default=0.8)
+        g.add_argument("--rded_der_weight", type=float, default=0.3)
+        g.add_argument("--rded_ricap_beta", type=float, default=0.3)
+        g.add_argument("--rded_patchmix_beta", type=float, default=0.5)
+        g.add_argument("--rded_patchmix_grid", type=int, default=2)
+        g.add_argument("--rded_patchmix_prob", type=float, default=0.5)
+        g.add_argument("--rded_proto_age_prior", type=float, default=0.0)
+        g.add_argument("--rded_use_prototypes", type=int, default=0)
+        g.add_argument("--rded_proto_weight", type=float, default=0.3)
+        g.add_argument("--rded_use_task_gate", type=int, default=0)
+        g.add_argument("--rded_task_gate_scale", type=float, default=20.0)
+        g.add_argument("--rded_task_gate_weight", type=float, default=0.35)
+        g.add_argument("--rded_task_age_prior", type=float, default=0.0)
+        g.add_argument("--rded_task_age_growth", type=float, default=0.5)
+        g.add_argument("--rded_task_age_max", type=float, default=3.0)
+        g.add_argument("--rded_task_bias_reg", type=float, default=0.01)
+        g.add_argument("--rded_task_bias_aug_repeats", type=int, default=6)
+        g.add_argument("--rded_class_bias_reg", type=float, default=0.02)
+        g.add_argument("--rded_class_bias_steps", type=int, default=0)
+        g.add_argument("--rded_balance_steps", type=int, default=0)
+        g.add_argument("--rded_balance_lr_scale", type=float, default=0.1)
+        g.add_argument("--rded_xder_gamma", type=float, default=0.85)
+        g.add_argument("--rded_future_constraint", type=int, default=1)
+        g.add_argument("--rded_past_constraint", type=int, default=0)
+        g.add_argument("--rded_constr_eta", type=float, default=0.1)
+        g.add_argument("--rded_constr_margin", type=float, default=0.3)
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
         super().__init__(backbone, loss, args, transform, dataset=dataset)
         assert isinstance(self.buffer, Buffer)
+
+        if not isinstance(self.net, _RDEDLogitBiasWrapper):
+            self.net = _RDEDLogitBiasWrapper(self.net).to(getattr(self, "device", "cpu"))
 
         if not isinstance(self.buffer, ProtectedBuffer):
             strategy = getattr(self.args, "sample_selection_strategy", "reservoir")
@@ -164,11 +265,14 @@ class ErRDED(Er):
                 sample_selection_strategy=strategy,
                 **extra,
             )
+        self._rded_adaptive_quota = bool(int(getattr(args, "rded_adaptive_quota", 0)))
+        self._rded_protected_budget = int(getattr(args, "rded_protected_budget", 0))
+        self._rded_store_raw_selected = bool(int(getattr(args, "rded_store_raw_selected", 0)))
 
         self._rded_per_class = int(args.rded_per_class)
         self._rded_identity = bool(getattr(args, "rded_identity", False))
         self._rded_debug = bool(getattr(args, "rded_debug", False))
-        self._kd_enabled = bool(getattr(args, "kd_replay", False))
+        self._kd_enabled = False
         self._kd_on_replay_only = bool(getattr(args, "kd_on_replay_only", True))
         self._kd_temperature = float(getattr(args, "kd_temperature", 20.0))
         self._kd_mix_cfg = Namespace(
@@ -180,7 +284,6 @@ class ErRDED(Er):
         self._kd_loss_weight = float(getattr(args, "kd_loss_weight", 1.0))
         self._kd_criterion = nn.KLDivLoss(reduction="batchmean")
         self._teacher_model: Optional[nn.Module] = None
-        self._teacher_seen_end: Optional[int] = None
         self._store_raw_replay = bool(int(getattr(args, "rded_store_raw_replay", 0)))
         self._rded_replay_steps = int(getattr(args, "rded_replay_steps", 1))
         self._rded_replay_bs = int(getattr(args, "rded_replay_bs", 0)) or int(getattr(args, "minibatch_size", 0) or 0)
@@ -192,6 +295,41 @@ class ErRDED(Er):
         self._tinyimg_cur_to_rded: Optional[torch.Tensor] = None
         self._tinyimg_rded_to_cur: Optional[torch.Tensor] = None
         self._tinyimg_map_k = int(getattr(args, "rded_tinyimg_map_k", 32))
+        self._buffer_augment = str(getattr(args, "rded_buffer_augment", "ricap_patchmix"))
+        self._replay_ce_weight = float(getattr(args, "rded_replay_ce_weight", 2.0))
+        self._der_weight = float(getattr(args, "rded_der_weight", 1.0))
+        self._ricap_beta = float(getattr(args, "rded_ricap_beta", 0.3))
+        self._patchmix_beta = float(getattr(args, "rded_patchmix_beta", 0.5))
+        self._patchmix_grid = max(1, int(getattr(args, "rded_patchmix_grid", 2)))
+        self._patchmix_prob = min(1.0, max(0.0, float(getattr(args, "rded_patchmix_prob", 0.5))))
+        self._prototype_labels: Optional[torch.Tensor] = None
+        self._prototype_features: Optional[torch.Tensor] = None
+        self._prototype_bias: Optional[torch.Tensor] = None
+        self._prototype_scale = 20.0
+        self._prototype_age_prior = float(getattr(args, "rded_proto_age_prior", 0.0))
+        self._use_prototypes = bool(int(getattr(args, "rded_use_prototypes", 0)))
+        self._prototype_weight = float(getattr(args, "rded_proto_weight", 0.3))
+        self._task_proto_ids: Optional[torch.Tensor] = None
+        self._task_proto_features: Optional[torch.Tensor] = None
+        self._task_proto_bias: Optional[torch.Tensor] = None
+        self._use_task_gate = bool(int(getattr(args, "rded_use_task_gate", 0)))
+        self._task_gate_scale = float(getattr(args, "rded_task_gate_scale", 20.0))
+        self._task_gate_weight = float(getattr(args, "rded_task_gate_weight", 0.35))
+        self._task_age_prior = float(getattr(args, "rded_task_age_prior", 1.2))
+        self._task_age_growth = float(getattr(args, "rded_task_age_growth", 0.5))
+        self._task_age_max = float(getattr(args, "rded_task_age_max", 3.0))
+        self._task_bias_reg = float(getattr(args, "rded_task_bias_reg", 0.01))
+        self._task_bias_aug_repeats = max(1, int(getattr(args, "rded_task_bias_aug_repeats", 6)))
+        self._class_bias_reg = float(getattr(args, "rded_class_bias_reg", 0.02))
+        self._class_bias_steps = int(getattr(args, "rded_class_bias_steps", 0))
+        self._balance_steps = int(getattr(args, "rded_balance_steps", 120))
+        self._balance_lr_scale = float(getattr(args, "rded_balance_lr_scale", 0.1))
+        self._xder_gamma = float(getattr(args, "rded_xder_gamma", 0.85))
+        self._future_constraint = bool(int(getattr(args, "rded_future_constraint", 1)))
+        self._past_constraint = bool(int(getattr(args, "rded_past_constraint", 0)))
+        self._constr_eta = float(getattr(args, "rded_constr_eta", 0.1))
+        self._constr_margin = float(getattr(args, "rded_constr_margin", 0.3))
+        self.update_counter = torch.zeros(int(getattr(self.args, "buffer_size", 0) or 0), device=self.buffer.device)
         
         if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
             n_classes = int(getattr(self.dataset, "N_CLASSES", 200) or 200)
@@ -231,7 +369,8 @@ class ErRDED(Er):
             input_size=int(getattr(args, "rded_input_size", 32)),
             identity=bool(getattr(args, "rded_identity", False)),
             debug=bool(getattr(args, "rded_debug", False)),
-            dataset_name = str(getattr(args, "rded_teacher_dataset", "cifar100")),
+            dataset_name=str(getattr(args, "rded_teacher_dataset", "cifar100")),
+            return_raw_selected=bool(getattr(args, "rded_store_raw_selected", 0)),
         )
         distill_teacher_arch = getattr(args, "rded_arch_name", None) or getattr(args, "rded_teacher_arch", None)
         if distill_teacher_arch:
@@ -291,7 +430,10 @@ class ErRDED(Er):
             else:
                 yi = int(y)
             if 0 <= yi < self.label_map.numel():
-                y = int(self.label_map[yi].item())
+                mapped = int(self.label_map[yi].item())
+                if mapped < 0:
+                    raise RuntimeError(f"TinyImageNet label {yi} has no RDED mapping.")
+                y = mapped
             return x, y
 
     class _LabelOffsetDataset(Dataset):
@@ -315,8 +457,13 @@ class ErRDED(Er):
 
     def _ensure_tinyimg_mapping(self, dataset: Dataset, device: torch.device, target_labels: List[int]) -> None:
         """
-        Infers missing current->RDED TinyImageNet class id mapping by running the RDED teacher
-        on real samples for those classes. This avoids relying on a brittle static permutation.
+        Fill current-label -> RDED-label mapping for TinyImageNet.
+
+        Mammoth TinyImageNet class ids and RDED TinyImageNet class ids may not use
+        the same ordering. This function uses the static mapping table already
+        defined at the top of the file:
+            _TINYIMG_MAMMOTH_TO_RDED
+            _TINYIMG_RDED_TO_MAMMOTH
         """
         if self._tinyimg_cur_to_rded is None or self._tinyimg_rded_to_cur is None:
             return
@@ -325,92 +472,31 @@ class ErRDED(Er):
         if not target_labels:
             return
 
-        cur_to_rded = self._tinyimg_cur_to_rded
-        missing = [c for c in target_labels if 0 <= c < cur_to_rded.numel() and int(cur_to_rded[c].item()) < 0]
-        if not missing:
-            return
+        n_cur = int(self._tinyimg_cur_to_rded.numel())
+        n_rded = int(self._tinyimg_rded_to_cur.numel())
 
-        teacher = self._get_teacher_model(device)
-        if teacher is None:
-            raise RuntimeError("TinyImageNet label mapping requires a teacher model.")
+        for c in target_labels:
+            if c < 0 or c >= n_cur:
+                continue
 
-        use_bridge = self._rded_src_mean is not None and self._rded_src_std is not None
-        if use_bridge:
-            mean, std = self._infer_dataset_norm_stats()
-            if mean is None or std is None:
-                raise RuntimeError("TinyImageNet label mapping requires dataset MEAN/STD.")
-            mean_t = torch.tensor(mean, dtype=torch.float32, device=device).view(1, 3, 1, 1)
-            std_t = torch.tensor(std, dtype=torch.float32, device=device).view(1, 3, 1, 1)
-        else:
-            mean_t = torch.tensor(_IMAGENET_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
-            std_t = torch.tensor(_IMAGENET_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+            rded_id = int(_TINYIMG_MAMMOTH_TO_RDED[c])
 
-        label_to_row = {int(c): i for i, c in enumerate(missing)}
-        logit_sums = torch.zeros((len(missing), 200), dtype=torch.float32, device=device)
-        counts = torch.zeros((len(missing),), dtype=torch.long, device=device)
-        k = max(1, int(self._tinyimg_map_k))
+            if rded_id < 0 or rded_id >= n_rded:
+                raise RuntimeError(
+                    f"TinyImageNet mapping invalid: current label {c} maps to RDED label {rded_id}."
+                )
 
-        loader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=0)
-        with torch.no_grad():
-            for xb, yb in loader:
-                if int(counts.min().item()) >= k:
-                    break
+            self._tinyimg_cur_to_rded[c] = int(rded_id)
+            self._tinyimg_rded_to_cur[rded_id] = int(c)
 
-                if not torch.is_tensor(yb):
-                    yb = torch.as_tensor(yb)
-
-                take = torch.zeros_like(yb, dtype=torch.bool)
-                yb_cpu = yb.detach().cpu().tolist()
-                for i, yi in enumerate(yb_cpu):
-                    row = label_to_row.get(int(yi))
-                    if row is None:
-                        continue
-                    if int(counts[row].item()) < k:
-                        take[i] = True
-                if not bool(take.any()):
-                    continue
-
-                xb = xb[take].to(device, non_blocking=True)
-                yb_take = yb[take].to(device, non_blocking=True)
-                if not xb.dtype.is_floating_point:
-                    xb = xb.float()
-                if float(xb.min()) >= -0.5 and float(xb.max()) <= 1.5:
-                    xb = (xb - mean_t) / std_t
-
-                logits = teacher(xb)
-                if logits.dim() != 2 or logits.size(1) != 200:
-                    raise RuntimeError(f"Expected teacher logits [B,200], got {tuple(logits.shape)}.")
-
-                for logit_row, yi in zip(logits, yb_take):
-                    c = int(yi.item())
-                    row = label_to_row.get(c)
-                    if row is None or int(counts[row].item()) >= k:
-                        continue
-                    logit_sums[row] += logit_row
-                    counts[row] += 1
-
-        for c in missing:
-            row = label_to_row[c]
-            if int(counts[row].item()) == 0:
-                raise RuntimeError(f"Could not infer TinyImageNet mapping for current label {c}.")
-
-            scores = logit_sums[row]
-            ranked = torch.argsort(scores, descending=True).tolist()
-            chosen_rded = None
-            for cand in ranked[:50]:
-                prev_cur = int(self._tinyimg_rded_to_cur[cand].item())
-                if prev_cur < 0 or prev_cur == c:
-                    chosen_rded = int(cand)
-                    break
-            if chosen_rded is None:
-                chosen_rded = int(ranked[0])
-
-            prev = int(self._tinyimg_cur_to_rded[c].item())
-            if prev >= 0 and prev != chosen_rded and self._rded_debug:
-                print(f"[ErRDED-DEBUG] tinyimg mapping changed for cur={c}: {prev} -> {chosen_rded}")
-
-            self._tinyimg_cur_to_rded[c] = int(chosen_rded)
-            self._tinyimg_rded_to_cur[int(chosen_rded)] = int(c)
+        if getattr(self, "_rded_debug", False):
+            mapped = int((self._tinyimg_cur_to_rded >= 0).sum().item())
+            print(
+                "[TINY MAP DEBUG]",
+                f"mapped_n={mapped}",
+                f"target_minmax={(min(target_labels), max(target_labels)) if target_labels else None}",
+                flush=True,
+            )
 
     def _extract_indexable_train_ds(self, dataset) -> Dataset:
         if hasattr(dataset, "train_loader") and dataset.train_loader is not None:
@@ -517,190 +603,6 @@ class ErRDED(Er):
 
         return tv_transforms.Compose(augment)
 
-    def _build_teacher_from_rded(self, device: torch.device) -> Optional[nn.Module]:
-        if rded_load_model is None:
-            return None
-        dataset_key = (self._teacher_dataset or "cifar100").lower()
-        arch = self._teacher_arch
-        if not arch:
-            arch = "resnet18_modified" if "cifar" in dataset_key or dataset_key == "tinyimagenet" else "resnet18"
-
-        print("[ErRDED-DEBUG] teacher build:",
-            f"dataset_key={dataset_key}",
-            f"arch={arch}",
-            f"expects_rded_order={'YES (official RDED)' if True else 'unknown'}")
-
-
-        dataset_nclass = {
-            "cifar10": 10,
-            "cifar100": 100,
-            "tinyimagenet": 200,
-            "imagenet-10": 10,
-            "imagenet-nette": 10,
-            "imagenet-woof": 10,
-            "imagenet-100": 100,
-            "imagenet-1k": 1000,
-        }
-        nclass = int(dataset_nclass.get(dataset_key, 100))
-        classes = list(range(nclass))
-        teacher = rded_load_model(model_name=arch, dataset=dataset_key, pretrained=True, classes=classes)
-        teacher.to(device)
-        teacher.eval()
-        for p in teacher.parameters():
-            p.requires_grad = False
-        return self._wrap_teacher_for_rded_input(teacher)
-
-    def _build_teacher_from_ckpt(self, device: torch.device) -> Optional[nn.Module]:
-        ckpt_path = getattr(self.args, "teacher_ckpt", None)
-        if not ckpt_path:
-            return None
-        ckpt = torch.load(ckpt_path, map_location=device)
-        arch = ckpt.get("arch", "resnet18")
-        dataset_name = ckpt.get("dataset", "cifar100")
-        num_classes = int(ckpt.get("num_classes", getattr(self, "num_classes", 100)))
-
-        if arch == "resnet18":
-            teacher = tv_models.resnet18(weights=None)
-        elif arch == "resnet34":
-            teacher = tv_models.resnet34(weights=None)
-        else:
-            teacher = rded_load_model(model_name=arch, dataset=dataset_name, pretrained=False, classes=list(range(num_classes)))
-
-        if hasattr(teacher, "conv1"):
-            teacher.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        if hasattr(teacher, "maxpool"):
-            teacher.maxpool = nn.Identity()
-        if hasattr(teacher, "fc"):
-            teacher.fc = nn.Linear(teacher.fc.in_features, num_classes)
-
-        state = ckpt["model_state"] if "model_state" in ckpt else ckpt
-        teacher.load_state_dict(state)
-        teacher.to(device)
-        teacher.eval()
-        for p in teacher.parameters():
-            p.requires_grad = False
-        return self._wrap_teacher_for_rded_input(teacher)
-
-    def _wrap_teacher_for_rded_input(self, teacher: nn.Module) -> nn.Module:
-        modules = []
-        if self._rded_src_mean is not None and self._rded_src_std is not None:
-            bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std).to(
-                next(teacher.parameters()).device
-            )
-            modules.append(bridge)
-        modules.append(teacher)
-
-        base = teacher if len(modules) == 1 else nn.Sequential(*modules)
-        wrapped = _TeacherWithRaw(base, permute=None)
-        for p in wrapped.parameters():
-            p.requires_grad = False
-        wrapped.eval()
-        return wrapped
-
-    def _get_teacher_model(self, device: torch.device) -> Optional[nn.Module]:
-        """
-        KD teacher = frozen snapshot of the current CL model after the previous task.
-        No pretrained teacher is loaded here.
-        """
-        if self._teacher_model is None:
-            if self._rded_debug:
-                print("[ErRDED-DEBUG] KD skipped: no current-model teacher snapshot yet.")
-            return None
-
-        cur_dev = next(self._teacher_model.parameters()).device
-        if cur_dev != device:
-            self._teacher_model = self._teacher_model.to(device)
-
-        self._teacher_model.eval()
-        return self._teacher_model
-
-    def _compute_kd_loss(
-        self,
-        mix_inputs: torch.Tensor,
-        temperature: float,
-        teacher: Optional[nn.Module] = None,
-    ) -> Optional[torch.Tensor]:
-        device = mix_inputs.device
-        teacher = teacher or self._get_teacher_model(device)
-        if teacher is None:
-            if self._rded_debug:
-                print("[ErRDED-DEBUG] KD enabled but no teacher model available; skipping KD step.")
-            return None
-
-        student_logits = self.net(mix_inputs)
-        with torch.no_grad():
-            if self._rded_debug:
-                mi = mix_inputs.detach()
-                if not mi.dtype.is_floating_point:
-                    mi = mi.float()
-                try:
-                    mi_min = float(mi.min())
-                    mi_max = float(mi.max())
-                    mi_mean = float(mi.mean())
-                    mi_std = float(mi.std(unbiased=False))
-                except Exception:
-                    mi_min = mi_max = mi_mean = mi_std = float("nan")
-                print(
-                    "[ErRDED-DEBUG] KD teacher inputs:",
-                    f"shape={tuple(mix_inputs.shape)}",
-                    f"dtype={mix_inputs.dtype}",
-                    f"device={mix_inputs.device}",
-                    f"min={mi_min:.5f}",
-                    f"max={mi_max:.5f}",
-                    f"mean={mi_mean:.5f}",
-                    f"std={mi_std:.5f}",
-                )
-            teacher_logits = teacher(mix_inputs)
-
-        if (
-            self._tinyimg_cur_to_rded is not None
-            and teacher_logits.dim() == 2
-            and teacher_logits.size(1) == 200
-            and student_logits.dim() == 2
-            and student_logits.size(1) >= 200
-        ):
-            cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
-            cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
-            if cur_ids.numel() > 0:
-                rded_ids = cur_to_rded[cur_ids]
-                teacher_sub = teacher_logits.index_select(1, rded_ids)
-                student_sub = student_logits.index_select(1, cur_ids)
-                soft_mix_label = F.softmax(teacher_sub / temperature, dim=1)
-                soft_pred_mix_label = F.log_softmax(student_sub / temperature, dim=1)
-                kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
-            else:
-                if self._rded_debug:
-                    print("[ErRDED-DEBUG] KD: tinyimg mapping not ready; skipping KD step.")
-                return None
-        else:
-            seen = self._teacher_seen_end
-
-            if seen is None:
-                if self._rded_debug:
-                    print("[ErRDED-DEBUG] KD skipped: teacher_seen_end is None.")
-                return None
-
-            seen = min(int(seen), teacher_logits.size(1), student_logits.size(1))
-
-            if seen <= 0:
-                if self._rded_debug:
-                    print("[ErRDED-DEBUG] KD skipped: no teacher-visible classes.")
-                return None
-
-            idx = torch.arange(seen, device=device)
-
-            teacher_sub = teacher_logits.index_select(1, idx)
-            student_sub = student_logits.index_select(1, idx)
-
-            soft_mix_label = F.softmax(teacher_sub / temperature, dim=1)
-            soft_pred_mix_label = F.log_softmax(student_sub / temperature, dim=1)
-            kd_loss = self._kd_criterion(soft_pred_mix_label, soft_mix_label) * (temperature * temperature)
-        if self._rded_debug:
-            sums = soft_mix_label.sum(dim=1)
-            print(f"[ErRDED-DEBUG] KD soft labels: shape={tuple(soft_mix_label.shape)} min={float(soft_mix_label.min()):.4f} max={float(soft_mix_label.max()):.4f} sum_mean={float(sums.mean()):.4f}")
-
-        return kd_loss
-
     def begin_task(self, dataset):
         if getattr(self, "_rded_debug", False):
             print(f"[DBG] ErRDED.begin_task called: current_task={getattr(self, 'current_task', None)}")
@@ -740,11 +642,943 @@ class ErRDED(Er):
             print(f"[DBG BEGIN_TASK_MAP] mapped_n={int((cur_to_rded>=0).sum())} "
                 f"cur_labels_minmax={(min(cur_labels), max(cur_labels)) if cur_labels else None}")
 
+    def _forward_unbiased(self, inputs: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.net, _RDEDLogitBiasWrapper):
+            return self.net.forward_unbiased(inputs)
+        return self.net(inputs)
+
+    def _features(self, inputs: torch.Tensor) -> torch.Tensor:
+        net = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        if hasattr(net, "features"):
+            return net.features(inputs)
+        try:
+            return net(inputs, returnt="features")
+        except TypeError:
+            return net(inputs)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._use_task_gate
+            and not self.net.training
+            and self._task_proto_features is not None
+            and self._task_proto_ids is not None
+            and self._task_proto_features.numel() > 0
+        ):
+            dataset = getattr(self, "dataset", None)
+            classes_per_task = int(getattr(dataset, "N_CLASSES_PER_TASK", 0) or 0)
+            if classes_per_task > 0:
+                base_logits = self.net(x)
+                feats = F.normalize(self._features(x), dim=1)
+                task_feats = self._task_proto_features.to(device=x.device, dtype=feats.dtype)
+                task_ids = self._task_proto_ids.to(device=x.device)
+                task_logits = self._task_gate_scale * feats.matmul(task_feats.t())
+                if self._task_proto_bias is not None and self._task_proto_bias.numel() == task_logits.size(1):
+                    task_logits = task_logits + self._task_proto_bias.to(device=x.device, dtype=task_logits.dtype)
+                out = base_logits.clone()
+                num_classes = base_logits.size(1)
+                centered = task_logits - task_logits.mean(dim=1, keepdim=True)
+                for col, task_id in enumerate(task_ids.tolist()):
+                    task_id = int(task_id)
+                    start = task_id * classes_per_task
+                    end = min(start + classes_per_task, num_classes)
+                    if start < end:
+                        out[:, start:end] = out[:, start:end] + self._task_gate_weight * centered[:, col].view(-1, 1)
+                return out
+
+        if (
+            self._use_prototypes
+            and
+            not self.net.training
+            and self._prototype_features is not None
+            and self._prototype_labels is not None
+            and self._prototype_features.numel() > 0
+        ):
+            feats = F.normalize(self._features(x), dim=1)
+            protos = self._prototype_features.to(device=x.device, dtype=feats.dtype)
+            labels = self._prototype_labels.to(device=x.device)
+            proto_logits = self._prototype_scale * feats.matmul(protos.t())
+            if self._prototype_bias is not None and self._prototype_bias.numel() == proto_logits.size(1):
+                proto_logits = proto_logits + self._prototype_bias.to(device=x.device, dtype=proto_logits.dtype)
+            dataset = getattr(self, "dataset", None)
+            classes_per_task = int(getattr(dataset, "N_CLASSES_PER_TASK", 0) or 0)
+            if classes_per_task > 0 and self._prototype_age_prior != 0:
+                max_task = max(0, int(getattr(self, "current_task", 0)) - 1)
+                task_ids = torch.div(labels, classes_per_task, rounding_mode="floor")
+                proto_logits = proto_logits + self._prototype_age_prior * (max_task - task_ids).clamp(min=0).to(proto_logits.dtype)
+            base_logits = self.net(x)
+            out = base_logits.clone()
+            out[:, labels] = out[:, labels] + self._prototype_weight * proto_logits
+            return out
+        return self.net(x)
+
+    def _buffer_items_by_class(self) -> Dict[int, List[torch.Tensor]]:
+        out: Dict[int, List[torch.Tensor]] = {}
+        if self.buffer.is_empty() or not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "labels"):
+            return out
+        examples = self.buffer.examples[:len(self.buffer)].detach().cpu()
+        labels = self.buffer.labels[:len(self.buffer)].detach().long().cpu()
+        for x, y in zip(examples, labels):
+            out.setdefault(int(y.item()), []).append(x)
+        return out
+
+    def _current_task_items_by_class(self, dataset: Dataset, classes: List[int], quota: int) -> Dict[int, List[torch.Tensor]]:
+        wanted = {int(c): [] for c in classes}
+        if not wanted or quota <= 0:
+            return wanted
+        loader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=0)
+        with torch.no_grad():
+            for xb, yb in loader:
+                if not torch.is_tensor(yb):
+                    yb = torch.as_tensor(yb)
+                for xi, yi in zip(xb, yb):
+                    ci = int(yi.item())
+                    bucket = wanted.get(ci)
+                    if bucket is None or len(bucket) >= quota:
+                        continue
+                    bucket.append(xi.detach().cpu())
+                if all(len(v) >= quota for v in wanted.values()):
+                    break
+        return wanted
+
+    @staticmethod
+    def _take_balanced(items_by_class: Dict[int, List[torch.Tensor]], buffer_size: int):
+        classes = sorted(c for c, xs in items_by_class.items() if xs)
+        if not classes:
+            return None
+        quota = max(1, buffer_size // len(classes))
+        selected_x, selected_y, leftovers = [], [], []
+        for c in classes:
+            xs = items_by_class[c]
+            order = torch.randperm(len(xs)).tolist()
+            take = min(quota, len(xs))
+            for pos in order[:take]:
+                selected_x.append(xs[pos])
+                selected_y.append(c)
+            for pos in order[take:]:
+                leftovers.append((c, xs[pos]))
+        remaining = buffer_size - len(selected_x)
+        if remaining > 0 and leftovers:
+            for pos in torch.randperm(len(leftovers)).tolist()[:remaining]:
+                c, x = leftovers[pos]
+                selected_x.append(x)
+                selected_y.append(c)
+        if not selected_x:
+            return None
+        
+        perm = torch.randperm(len(selected_x)).tolist()
+        xs = torch.stack([selected_x[i] for i in perm], dim=0)
+        ys = torch.tensor([selected_y[i] for i in perm], dtype=torch.long)
+        return xs, ys
+
+    def _rebuild_balanced_buffer(self, dataset: Dataset, device: torch.device) -> None:
+        current_classes = [int(c) for c in self._seen_classes(dataset, device)]
+        items = self._buffer_items_by_class()
+        seen_classes = sorted(set(items.keys()).union(current_classes))
+        if not seen_classes:
+            return
+        quota = max(1, int(self.buffer.buffer_size) // len(seen_classes))
+        for c, xs in self._current_task_items_by_class(dataset, current_classes, quota).items():
+            if xs:
+                items[c] = xs
+        packed = self._take_balanced(items, int(self.buffer.buffer_size))
+        if packed is None:
+            return
+        xs, ys = packed
+        with torch.no_grad():
+            logit_inputs = apply_transform(xs.to(device), transform=self.transform)
+            logits = self._forward_unbiased(logit_inputs).detach().cpu()
+        self.buffer.empty()
+        if hasattr(self.buffer, "set_protected_size"):
+            self.buffer.set_protected_size(0)
+        self.buffer.add_data(
+            examples=xs.to(self.buffer.device),
+            labels=ys.to(self.buffer.device),
+            logits=logits.to(self.buffer.device),
+        )
+
+    def _buffer_all_batch(self, device: torch.device):
+        if self.buffer.is_empty() or not hasattr(self.buffer, "get_all_data"):
+            return None
+        batch = self.buffer.get_all_data(transform=self.transform, device=device)
+        if len(batch) < 2:
+            return None
+        return batch[0], batch[1].long()
+
+    def _refresh_buffer_logits(self, device: torch.device) -> None:
+        if self.buffer.is_empty() or not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "logits"):
+            return
+        examples = self.buffer.examples[:len(self.buffer)].detach()
+        was_training = self.net.training
+        self.net.eval()
+        refreshed = []
+        with torch.no_grad():
+            for start in range(0, examples.size(0), 128):
+                xb = examples[start:start + 128].to(device)
+                xb = apply_transform(xb, transform=self.transform)
+                refreshed.append(self._forward_unbiased(xb).detach().to(self.buffer.device))
+        self.net.train(was_training)
+        if refreshed:
+            self.buffer.logits[:len(self.buffer)] = torch.cat(refreshed, dim=0)
+
+    def _calibrate_logit_bias_from_buffer(self, device: torch.device) -> None:
+        if not isinstance(self.net, _RDEDLogitBiasWrapper):
+            return
+        if self.buffer.is_empty() or not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "labels"):
+            return
+        raw_inputs = self.buffer.examples[:len(self.buffer)].detach().to(device)
+        labels = self.buffer.labels[:len(self.buffer)].detach().long().to(device)
+        if raw_inputs.numel() == 0 or labels.numel() == 0:
+            return
+        was_training = self.net.training
+        self.net.eval()
+        logit_sum = None
+        with torch.no_grad():
+            for _ in range(int(self._task_bias_aug_repeats)):
+                aug_inputs = apply_transform(raw_inputs, transform=self.transform)
+                aug_logits = self._forward_unbiased(aug_inputs).detach().float()
+                logit_sum = aug_logits if logit_sum is None else logit_sum + aug_logits
+            logits = logit_sum / float(self._task_bias_aug_repeats)
+        self.net.train(was_training)
+        if logits.dim() != 2:
+            return
+
+        num_classes = logits.size(1)
+        valid = (labels >= 0) & (labels < num_classes)
+        if not bool(valid.any()):
+            return
+        labels = labels[valid].detach().long().cpu()
+        scores = logits[valid].detach().float().cpu()
+
+        dataset = getattr(self, "dataset", None)
+        classes_per_task = int(getattr(dataset, "N_CLASSES_PER_TASK", 0) or 0)
+        if classes_per_task <= 0:
+            n_tasks = int(getattr(dataset, "N_TASKS", 0) or 0)
+            if n_tasks > 0 and num_classes % n_tasks == 0:
+                classes_per_task = num_classes // n_tasks
+        if classes_per_task <= 0:
+            classes_per_task = 10 if num_classes % 10 == 0 else num_classes
+
+        task_targets = torch.div(labels, classes_per_task, rounding_mode="floor")
+        seen_tasks = sorted(int(t) for t in torch.unique(task_targets).tolist())
+        if not seen_tasks:
+            return
+        task_scores = []
+        for task_id in seen_tasks:
+            start = task_id * classes_per_task
+            end = min(start + classes_per_task, num_classes)
+            task_scores.append(scores[:, start:end].max(dim=1).values)
+        task_scores = torch.stack(task_scores, dim=1)
+        target_map = {task_id: i for i, task_id in enumerate(seen_tasks)}
+        mapped_targets = torch.tensor([target_map[int(t.item())] for t in task_targets], dtype=torch.long)
+
+        age_strength = float(self._task_age_prior)
+        if len(seen_tasks) > 4:
+            age_strength += float(self._task_age_growth) * float(len(seen_tasks) - 4)
+        if self._task_age_max > 0:
+            age_strength = min(age_strength, float(self._task_age_max))
+
+        prior = torch.zeros(len(seen_tasks), dtype=torch.float32)
+        max_seen_task = max(seen_tasks)
+        for i, task_id in enumerate(seen_tasks):
+            prior[i] = age_strength * float(max_seen_task - int(task_id))
+        task_bias = prior.clone().requires_grad_()
+        opt = torch.optim.Adam([task_bias], lr=0.1)
+        for _ in range(400):
+            opt.zero_grad(set_to_none=True)
+            centered = task_bias - task_bias.mean()
+            loss = F.cross_entropy(task_scores + centered, mapped_targets)
+            loss = loss + max(float(self._task_bias_reg), 0.0) * (task_bias - prior).square().mean()
+            loss.backward()
+            opt.step()
+
+        centered = task_bias.detach() - task_bias.detach().mean()
+        class_prior = torch.zeros(num_classes, dtype=torch.float32)
+        for i, task_id in enumerate(seen_tasks):
+            start = task_id * classes_per_task
+            end = min(start + classes_per_task, num_classes)
+            class_prior[start:end] = centered[i]
+
+        seen_classes = sorted(int(c) for c in torch.unique(labels).tolist() if 0 <= int(c) < num_classes)
+        if not seen_classes:
+            self.net.set_logit_bias(class_prior.clamp(-50.0, 50.0))
+            return
+        if int(self._class_bias_steps) <= 0:
+            self.net.set_logit_bias(class_prior.clamp(-50.0, 50.0))
+            return
+        seen_idx = torch.tensor(seen_classes, dtype=torch.long)
+        class_map = {c: i for i, c in enumerate(seen_classes)}
+        mapped_labels = torch.tensor([class_map[int(c.item())] for c in labels], dtype=torch.long)
+        prior_seen = class_prior[seen_idx].clone()
+        class_bias = prior_seen.clone().requires_grad_()
+        opt = torch.optim.Adam([class_bias], lr=0.05)
+        steps = max(0, int(self._class_bias_steps))
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            centered_class = class_bias - class_bias.mean()
+            seen_scores = scores[:, seen_idx] + centered_class
+            loss = F.cross_entropy(seen_scores, mapped_labels)
+            loss = loss + max(float(self._class_bias_reg), 0.0) * (class_bias - prior_seen).square().mean()
+            loss.backward()
+            opt.step()
+
+        full_bias = class_prior.clone()
+        full_bias[seen_idx] = class_bias.detach() - class_bias.detach().mean()
+        self.net.set_logit_bias(full_bias.clamp(-50.0, 50.0))
+
+    def _refresh_buffer_prototypes(self, device: torch.device) -> None:
+        batch = self._buffer_all_batch(device)
+        if batch is None:
+            self._prototype_labels = None
+            self._prototype_features = None
+            self._prototype_bias = None
+            self._task_proto_ids = None
+            self._task_proto_features = None
+            self._task_proto_bias = None
+            return
+        inputs, labels = batch
+        was_training = self.net.training
+        self.net.eval()
+        with torch.no_grad():
+            feats = F.normalize(self._features(inputs), dim=1)
+        self.net.train(was_training)
+        proto_labels, proto_feats = [], []
+        for c in torch.unique(labels).tolist():
+            c = int(c)
+            idx = labels == c
+            if not bool(idx.any()):
+                continue
+            proto_labels.append(c)
+            proto_feats.append(F.normalize(feats[idx].mean(dim=0, keepdim=True), dim=1).squeeze(0).detach().cpu())
+        if not proto_feats:
+            self._prototype_labels = None
+            self._prototype_features = None
+            self._prototype_bias = None
+            self._task_proto_ids = None
+            self._task_proto_features = None
+            self._task_proto_bias = None
+            return
+        self._prototype_labels = torch.tensor(proto_labels, dtype=torch.long)
+        self._prototype_features = torch.stack(proto_feats, dim=0)
+        label_to_proto = {int(c): i for i, c in enumerate(proto_labels)}
+        target_idx = torch.tensor([label_to_proto[int(c.item())] for c in labels], dtype=torch.long)
+        proto_logits = self._prototype_scale * feats.detach().cpu().matmul(self._prototype_features.t())
+        bias = torch.zeros(len(proto_labels), dtype=torch.float32, requires_grad=True)
+        opt = torch.optim.Adam([bias], lr=0.1)
+        for _ in range(300):
+            opt.zero_grad(set_to_none=True)
+            centered = bias - bias.mean()
+            loss = F.cross_entropy(proto_logits + centered, target_idx)
+            loss = loss + 1e-3 * centered.square().mean()
+            loss.backward()
+            opt.step()
+        self._prototype_bias = (bias.detach() - bias.detach().mean()).clamp(-20.0, 20.0)
+
+        dataset = getattr(self, "dataset", None)
+        classes_per_task = int(getattr(dataset, "N_CLASSES_PER_TASK", 0) or 0)
+        if classes_per_task <= 0:
+            self._task_proto_ids = None
+            self._task_proto_features = None
+            self._task_proto_bias = None
+            return
+        task_targets = torch.div(labels.detach().cpu(), classes_per_task, rounding_mode="floor")
+        task_ids, task_feats = [], []
+        feats_cpu = feats.detach().cpu()
+        for task_id in torch.unique(task_targets).tolist():
+            task_id = int(task_id)
+            idx = task_targets == task_id
+            if not bool(idx.any()):
+                continue
+            task_ids.append(task_id)
+            task_feats.append(F.normalize(feats_cpu[idx].mean(dim=0, keepdim=True), dim=1).squeeze(0))
+        if not task_feats:
+            self._task_proto_ids = None
+            self._task_proto_features = None
+            self._task_proto_bias = None
+            return
+        self._task_proto_ids = torch.tensor(task_ids, dtype=torch.long)
+        self._task_proto_features = torch.stack(task_feats, dim=0)
+        target_map = {task_id: i for i, task_id in enumerate(task_ids)}
+        mapped_targets = torch.tensor([target_map[int(t.item())] for t in task_targets], dtype=torch.long)
+        task_logits = self._task_gate_scale * feats_cpu.matmul(self._task_proto_features.t())
+        prior = torch.zeros(len(task_ids), dtype=torch.float32)
+        max_task = max(task_ids)
+        for i, task_id in enumerate(task_ids):
+            prior[i] = self._task_age_prior * float(max_task - task_id)
+        task_bias = prior.clone().requires_grad_()
+        opt = torch.optim.Adam([task_bias], lr=0.1)
+        for _ in range(300):
+            opt.zero_grad(set_to_none=True)
+            centered = task_bias - task_bias.mean()
+            loss = F.cross_entropy(task_logits + centered, mapped_targets)
+            loss = loss + max(float(self._task_bias_reg), 0.0) * (task_bias - prior).square().mean()
+            loss.backward()
+            opt.step()
+        self._task_proto_bias = (task_bias.detach() - task_bias.detach().mean()).clamp(-20.0, 20.0)
+
+    @staticmethod
+    def _soft_ce(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return -(targets * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+
+    def _xder_update_logits(self, old: torch.Tensor, new: torch.Tensor, gt: torch.Tensor, task_start: int, n_tasks: int) -> torch.Tensor:
+        if old.numel() == 0 or new.numel() == 0 or n_tasks <= 0:
+            return old
+        cpt = int(self.cpt)
+        start = int(task_start) * cpt
+        end = min(start + int(n_tasks) * cpt, old.size(1), new.size(1))
+        if start >= end:
+            return old
+
+        updated = old.clone()
+        transplant = new[:, start:end].detach().clone()
+        rows = torch.arange(len(gt), device=gt.device)
+        gt = gt.long()
+        gt_values = old[rows, gt].detach()
+        max_values = transplant.max(1).values.detach()
+        mask = max_values > gt_values
+        if bool(mask.any()):
+            coeff = self._xder_gamma * gt_values[mask] / (max_values[mask] + 1e-8)
+            transplant[mask] = transplant[mask] * coeff.unsqueeze(1)
+        updated[:, start:end] = transplant
+        return updated
+
+    def _xder_reduce_old_buffer(self) -> None:
+        if self.current_task <= 0 or self.buffer.is_empty() or not hasattr(self.buffer, "logits"):
+            return
+        cpt = int(self.cpt)
+        examples_per_class = int(self.args.buffer_size) // ((int(self.current_task) + 1) * cpt)
+        if examples_per_class <= 0:
+            return
+
+        all_data = self.buffer.get_all_data()
+        buf_x, buf_y, buf_logits = all_data[0], all_data[1].long(), all_data[2]
+        buf_task_labels = all_data[3].long() if len(all_data) > 3 else torch.div(buf_y, cpt, rounding_mode="floor")
+
+        keep_x, keep_y, keep_logits, keep_task_labels = [], [], [], []
+        for label in torch.unique(buf_y).tolist():
+            idx = torch.nonzero(buf_y == int(label), as_tuple=False).view(-1)
+            if idx.numel() == 0:
+                continue
+            idx = idx[torch.randperm(idx.numel())[:examples_per_class]]
+            keep_x.append(buf_x[idx])
+            keep_y.append(buf_y[idx])
+            keep_logits.append(buf_logits[idx])
+            keep_task_labels.append(buf_task_labels[idx])
+
+        self.buffer.empty()
+        if hasattr(self.buffer, "set_protected_size"):
+            self.buffer.set_protected_size(0)
+        if keep_x:
+            self.buffer.add_data(
+                examples=torch.cat(keep_x).to(self.buffer.device),
+                labels=torch.cat(keep_y).to(self.buffer.device),
+                logits=torch.cat(keep_logits).to(self.buffer.device),
+                task_labels=torch.cat(keep_task_labels).to(self.buffer.device),
+            )
+
+    def _xder_add_current_task_to_buffer(self, dataset, device: torch.device) -> None:
+        cpt = int(self.cpt)
+        remaining = int(self.args.buffer_size) - len(self.buffer)
+        if remaining <= 0:
+            return
+        examples_per_class = remaining // cpt
+        extra = remaining - examples_per_class * cpt
+        quotas = torch.full((cpt,), examples_per_class, dtype=torch.long)
+        if extra > 0:
+            quotas[torch.randperm(cpt)[:extra]] += 1
+
+        self.net.eval()
+        with torch.no_grad():
+            for data in dataset.train_loader:
+                inputs, labels, not_aug_inputs = data[0], data[1], data[2]
+                labels = labels.long().to(device)
+                inputs = inputs.to(device, non_blocking=True)
+                not_aug_inputs = not_aug_inputs.to(device, non_blocking=True)
+
+                if bool((quotas <= 0).all()):
+                    break
+
+                outputs = self._forward_unbiased(inputs).detach()
+                if self.current_task > 0:
+                    outputs = self._xder_update_logits(outputs, outputs, labels, 0, self.current_task)
+
+                flags = torch.zeros(labels.size(0), dtype=torch.bool, device=device)
+                for i, label in enumerate(labels):
+                    local = int(label.item()) % cpt
+                    if 0 <= local < cpt and quotas[local] > 0:
+                        flags[i] = True
+                        quotas[local] -= 1
+
+                if bool(flags.any()):
+                    task_labels = torch.full((int(flags.sum().item()),), int(self.current_task), dtype=torch.long, device=device)
+                    self.buffer.add_data(
+                        examples=not_aug_inputs[flags].to(self.buffer.device),
+                        labels=labels[flags].to(self.buffer.device),
+                        logits=outputs[flags].to(self.buffer.device),
+                        task_labels=task_labels.to(self.buffer.device),
+                    )
+
+    def _xder_update_future_past_logits(self, device: torch.device) -> None:
+        if self.current_task <= 0 or self.buffer.is_empty() or not hasattr(self.buffer, "logits"):
+            return
+        batch = self.buffer.get_data(len(self.buffer), transform=self.transform, return_index=True, device=device)
+        if len(batch) < 4:
+            return
+        buf_idx, buf_inputs, buf_labels, buf_logits = batch[0], batch[1], batch[2].long(), batch[3]
+        with torch.no_grad():
+            outputs = []
+            batch_size = int(getattr(self.args, "batch_size", 128) or 128)
+            for start in range(0, buf_inputs.size(0), batch_size):
+                outputs.append(self._forward_unbiased(buf_inputs[start:start + batch_size]).detach())
+            buf_outputs = torch.cat(outputs, dim=0)
+
+        chosen = torch.div(buf_labels, int(self.cpt), rounding_mode="floor") < int(self.current_task)
+        if bool(chosen.any()):
+            updated = self._xder_update_logits(
+                buf_logits[chosen],
+                buf_outputs[chosen],
+                buf_labels[chosen],
+                self.current_task,
+                self.n_tasks - self.current_task,
+            )
+            self.buffer.logits[buf_idx[chosen].to(self.buffer.device)] = updated.to(self.buffer.device)
+            if hasattr(self.buffer, "task_labels"):
+                self.buffer.task_labels[buf_idx[chosen].to(self.buffer.device)] = int(self.current_task)
+
+    def _patchmix_batch(self, inputs: torch.Tensor) -> torch.Tensor:
+        grid = int(self._patchmix_grid)
+        if grid <= 1 or inputs.dim() != 4:
+            return inputs
+        mixed = inputs.clone()
+        b, _, h, w = mixed.shape
+        patch_h = h // grid
+        patch_w = w // grid
+        if patch_h <= 0 or patch_w <= 0:
+            return inputs
+        alpha = max(float(self._patchmix_beta), 1e-6)
+        coords = []
+        for i in range(grid):
+            for j in range(grid):
+                h0 = i * patch_h
+                h1 = h if i == grid - 1 else (i + 1) * patch_h
+                w0 = j * patch_w
+                w1 = w if j == grid - 1 else (j + 1) * patch_w
+                coords.append((h0, h1, w0, w1))
+
+        source = inputs.clone()
+        for n in range(b):
+            perm = torch.randperm(len(coords), device=inputs.device).tolist()
+            for dst_idx, src_idx in enumerate(perm):
+                if float(torch.rand((), device=inputs.device).item()) >= self._patchmix_prob:
+                    continue
+                h0, h1, w0, w1 = coords[dst_idx]
+                sh0, sh1, sw0, sw1 = coords[src_idx]
+                lam = float(np.random.beta(alpha, alpha))
+                mixed[n, :, h0:h1, w0:w1] = (
+                    lam * source[n, :, h0:h1, w0:w1]
+                    + (1.0 - lam) * source[n, :, sh0:sh1, sw0:sw1]
+                )
+        return mixed
+
+    def _consolidate_buffer(self, device: torch.device) -> None:
+        if self.buffer.is_empty() or self._balance_steps <= 0:
+            return
+
+        batch_size = int(getattr(self.args, "minibatch_size", 128) or 128)
+        old_lrs = []
+        for group in self.opt.param_groups:
+            old_lrs.append(group.get("lr", None))
+            if group.get("lr", None) is not None:
+                group["lr"] = float(group["lr"]) * max(float(self._balance_lr_scale), 1e-6)
+
+        was_training = self.net.training
+        self.net.train()
+        try:
+            for _ in range(int(self._balance_steps)):
+                replay = self._sample_replay(device, batch_size)
+                if replay is None:
+                    break
+                replay_inputs, replay_labels, replay_targets = replay
+                self.opt.zero_grad(set_to_none=True)
+                replay_logits = self._forward_unbiased(replay_inputs)
+                loss = F.cross_entropy(replay_logits, replay_labels)
+                if replay_targets is not None and replay_targets.shape == replay_logits.shape:
+                    loss = loss + 0.25 * self._der_weight * F.mse_loss(replay_logits, replay_targets)
+
+                if self._buffer_augment in ("patchmix", "ricap_patchmix"):
+                    patch_inputs = self._patchmix_batch(replay_inputs)
+                    loss = loss + 0.5 * F.cross_entropy(
+                        self._forward_unbiased(patch_inputs),
+                        replay_labels,
+                    )
+
+                if self._buffer_augment in ("ricap", "ricap_patchmix"):
+                    ricap_inputs, ricap_targets = self._ricap_batch(
+                        replay_inputs,
+                        replay_labels,
+                        replay_logits.size(1),
+                    )
+                    loss = loss + 0.5 * self._soft_ce(
+                        self._forward_unbiased(ricap_inputs),
+                        ricap_targets,
+                    )
+
+                if self._buffer_augment == "soft_cutmix":
+                    cutmix_inputs, cutmix_targets = self._soft_cutmix_batch(
+                        replay_inputs,
+                        replay_labels,
+                        replay_logits.size(1),
+                    )
+                    loss = loss + 0.5 * self._soft_ce(
+                        self._forward_unbiased(cutmix_inputs),
+                        cutmix_targets,
+                    )
+
+                loss.backward()
+                self.opt.step()
+        finally:
+            for group, lr in zip(self.opt.param_groups, old_lrs):
+                if lr is not None:
+                    group["lr"] = lr
+            self.net.train(was_training)
+
+    def _soft_cutmix_batch(self, inputs: torch.Tensor, labels: torch.Tensor, num_classes: int):
+        """
+        Standard CutMix on replay samples with area-weighted soft labels.
+        This mixes two buffer images and uses a soft target:
+            lam_adjusted * y_a + (1 - lam_adjusted) * y_b
+        """
+        if inputs.dim() != 4 or inputs.size(0) < 2:
+            return inputs, F.one_hot(labels, num_classes=num_classes).float()
+
+        alpha = max(float(getattr(self, "_patchmix_beta", 1.0)), 1e-6)
+        lam = float(np.random.beta(alpha, alpha))
+
+        b, c, h, w = inputs.shape
+        perm = torch.randperm(b, device=inputs.device)
+
+        bbx1, bby1, bbx2, bby2 = self._rand_bbox(inputs.size(), lam)
+
+        mixed = inputs.clone()
+        mixed[:, :, bbx1:bbx2, bby1:bby2] = inputs[perm, :, bbx1:bbx2, bby1:bby2]
+
+        # Adjust lambda by the actual replaced area.
+        cut_area = float((bbx2 - bbx1) * (bby2 - bby1))
+        total_area = float(h * w)
+        lam_adjusted = 1.0 - cut_area / max(total_area, 1.0)
+
+        y_a = F.one_hot(labels, num_classes=num_classes).to(dtype=inputs.dtype, device=inputs.device)
+        y_b = F.one_hot(labels[perm], num_classes=num_classes).to(dtype=inputs.dtype, device=inputs.device)
+
+        soft_targets = lam_adjusted * y_a + (1.0 - lam_adjusted) * y_b
+
+        return mixed, soft_targets
+
+
+    def _ricap_batch(self, inputs: torch.Tensor, labels: torch.Tensor, num_classes: int):
+        if inputs.dim() != 4 or inputs.size(0) < 4:
+            return inputs, F.one_hot(labels, num_classes=num_classes).float()
+        beta = max(float(self._ricap_beta), 1e-6)
+        b, _, h, w = inputs.shape
+        w_cut = int(np.round(w * np.random.beta(beta, beta)))
+        h_cut = int(np.round(h * np.random.beta(beta, beta)))
+        w_cut = min(max(w_cut, 1), w - 1)
+        h_cut = min(max(h_cut, 1), h - 1)
+        crops = [
+            (0, h_cut, 0, w_cut),
+            (0, h_cut, w_cut, w),
+            (h_cut, h, 0, w_cut),
+            (h_cut, h, w_cut, w),
+        ]
+        mixed = torch.empty_like(inputs)
+        soft = torch.zeros((b, num_classes), dtype=inputs.dtype, device=inputs.device)
+        for h0, h1, w0, w1 in crops:
+            perm = torch.randperm(b, device=inputs.device)
+            mixed[:, :, h0:h1, w0:w1] = inputs[perm, :, h0:h1, w0:w1]
+            weight = float((h1 - h0) * (w1 - w0)) / float(h * w)
+            soft += weight * F.one_hot(labels[perm], num_classes=num_classes).to(dtype=inputs.dtype)
+        return mixed, soft
+
+    def _sample_replay(self, device: torch.device, size: int):
+        if self.buffer.is_empty():
+            return None
+        size = max(1, int(size))
+        try:
+            batch = self.buffer.get_balanced_data(size, transform=self.transform)
+            inputs, labels = batch[0].to(device), batch[1].long().to(device)
+            logits = batch[2].to(device) if len(batch) > 2 else None
+        except Exception:
+            batch = self.buffer.get_data(size, transform=self.transform, device=device)
+            inputs, labels = batch[0], batch[1].long()
+            logits = batch[2].to(device) if len(batch) > 2 else None
+        if inputs.numel() == 0 or labels.numel() == 0:
+            return None
+        return inputs, labels, logits
+
+    def _balanced_buffer_add(self, examples: torch.Tensor, labels: torch.Tensor, logits: torch.Tensor) -> None:
+        if examples is None or examples.numel() == 0:
+            return
+        examples = examples.detach().to(self.buffer.device)
+        labels = labels.detach().long().to(self.buffer.device)
+        logits = logits.detach().to(self.buffer.device)
+
+        if not hasattr(self.buffer, "examples") or len(self.buffer) < int(self.buffer.buffer_size):
+            self.buffer.add_data(examples=examples, labels=labels, logits=logits)
+            return
+
+        filled = len(self.buffer)
+        for i in range(examples.size(0)):
+            label = labels[i]
+            labels_now = self.buffer.labels[:filled].long()
+            classes = torch.unique(torch.cat((labels_now.detach().cpu(), label.detach().cpu().view(1)))).tolist()
+            quota = max(1, int(np.ceil(float(self.buffer.buffer_size) / float(max(1, len(classes))))))
+            same = torch.nonzero(labels_now == label, as_tuple=False).view(-1)
+            if same.numel() >= quota:
+                if same.numel() == 0:
+                    continue
+                target = same[torch.randint(same.numel(), (1,), device=same.device)].item()
+            else:
+                uniq, cnt = torch.unique(labels_now, return_counts=True)
+                over_mask = cnt > quota
+                if bool(over_mask.any()):
+                    replace_scores = cnt.clone()
+                    replace_scores[~over_mask] = -1
+                    replace_class = uniq[replace_scores.argmax()]
+                else:
+                    replace_class = uniq[cnt.argmax()]
+                candidates = torch.nonzero(labels_now == replace_class, as_tuple=False).view(-1)
+                target = candidates[torch.randint(candidates.numel(), (1,), device=candidates.device)].item()
+            self.buffer.examples[target] = examples[i]
+            self.buffer.labels[target] = label
+            self.buffer.logits[target] = logits[i]
+
+
+    def _make_current_model_rded_scorer(self, device: torch.device) -> nn.Module:
+        base = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        scorer_base = copy.deepcopy(base).to(device)
+        scorer_base.eval()
+        for p in scorer_base.parameters():
+            p.requires_grad_(False)
+        mean, std = self._infer_dataset_norm_stats()
+        output_perm = None
+
+        if self._tinyimg_cur_to_rded is not None:
+            output_perm = torch.tensor(
+                _TINYIMG_RDED_TO_MAMMOTH,
+                dtype=torch.long,
+                device=device,
+            )
+
+        scorer = _CurrentModelRDEDScorer(
+            scorer_base,
+            mean,
+            std,
+            output_perm=output_perm,
+        ).to(device)
+        scorer.eval()
+        return scorer
+
+
+    def _get_rded_protected_budget(self) -> int:
+        budget = int(getattr(self, "_rded_protected_budget", 0))
+        if budget <= 0:
+            budget = int(getattr(self.args, "buffer_size", 0))
+        return max(1, min(budget, int(getattr(self.buffer, "buffer_size", self.args.buffer_size))))
+
+
+    def _adaptive_target_counts(self, seen_classes: List[int], budget: int) -> Dict[int, int]:
+        """
+        Return target count per seen class so protected buffer is full from task 1.
+        Example CIFAR-100, budget=500:
+        task1 10 classes -> 50/class
+        task2 20 classes -> 25/class
+        task3 30 classes -> 16 or 17/class
+        final 100 classes -> 5/class
+        """
+        seen_classes = sorted(int(c) for c in seen_classes)
+        if not seen_classes:
+            return {}
+
+        base = int(budget) // len(seen_classes)
+        rem = int(budget) - base * len(seen_classes)
+
+        counts = {c: base for c in seen_classes}
+
+        # Give remainder slots to earlier classes deterministically.
+        # This only matters for tasks like 30 classes where 500 is not divisible by 30.
+        for c in seen_classes[:rem]:
+            counts[c] += 1
+
+        return counts
+
+
+    def _first_indices_for_class(self, ys: torch.Tensor, c: int, n: int) -> torch.Tensor:
+        if ys is None or ys.numel() == 0 or n <= 0:
+            return torch.empty(0, dtype=torch.long, device=self.buffer.device)
+
+        idx = torch.nonzero(ys.long() == int(c), as_tuple=False).view(-1)
+        if idx.numel() == 0:
+            return idx
+        return idx[:int(n)]
+
+
+    def _get_old_protected_pack(self):
+        prot_filled = min(
+            int(getattr(self.buffer, "_protected_filled", 0)),
+            int(getattr(self.buffer, "protected_size", 0)),
+        )
+
+        if prot_filled <= 0:
+            return None, None, None, None
+
+        old_x = self.buffer.examples[:prot_filled].detach().clone()
+        old_y = self.buffer.labels[:prot_filled].detach().long().clone()
+
+        old_logits = None
+        if hasattr(self.buffer, "logits") and self.buffer.logits is not None and self.buffer.logits.numel() > 0:
+            old_logits = self.buffer.logits[:prot_filled].detach().clone()
+
+        old_task_labels = None
+        if hasattr(self.buffer, "task_labels") and self.buffer.task_labels is not None:
+            old_task_labels = self.buffer.task_labels[:prot_filled].detach().long().clone()
+
+        return old_x, old_y, old_logits, old_task_labels
+
+
+    def _rebuild_protected_with_targets(
+        self,
+        old_x,
+        old_y,
+        old_logits,
+        old_task_labels,
+        new_x,
+        new_y,
+        new_logits,
+        target_counts: Dict[int, int],
+        device: torch.device,
+    ) -> None:
+        """
+        Rebuild protected buffer from old + new crops.
+        For each class, keep first target_count samples.
+        Since RDED output order is score-ranked, this keeps top crops.
+        """
+        budget = self._get_rded_protected_budget()
+
+        parts_x, parts_y, parts_logits, parts_task = [], [], [], []
+
+        for c in sorted(target_counts.keys()):
+            need = int(target_counts[c])
+            if need <= 0:
+                continue
+
+            # Prefer old samples for old classes, preserving their current score order.
+            if old_x is not None and old_y is not None:
+                idx_old = self._first_indices_for_class(old_y.to(self.buffer.device), c, need)
+            else:
+                idx_old = torch.empty(0, dtype=torch.long, device=self.buffer.device)
+
+            take_old = min(int(idx_old.numel()), need)
+
+            if take_old > 0:
+                idx_old = idx_old[:take_old]
+                idx_old_x = idx_old.to(old_x.device)
+
+                parts_x.append(old_x.index_select(0, idx_old_x).to(self.buffer.device))
+                parts_y.append(old_y.index_select(0, idx_old_x.to(old_y.device)).to(self.buffer.device))
+
+                if old_logits is not None:
+                    parts_logits.append(
+                        old_logits.index_select(0, idx_old_x.to(old_logits.device)).to(self.buffer.device)
+                    )
+
+                if old_task_labels is not None:
+                    parts_task.append(
+                        old_task_labels.index_select(0, idx_old_x.to(old_task_labels.device)).to(self.buffer.device)
+                    )
+                else:
+                    parts_task.append(torch.full((take_old,), int(self.current_task), dtype=torch.long, device=self.buffer.device))
+
+            remain = need - take_old
+
+            # For current/new classes, take new RDED crops.
+            if remain > 0 and new_x is not None and new_y is not None:
+                idx_new = self._first_indices_for_class(new_y.to(self.buffer.device), c, remain)
+                take_new = min(int(idx_new.numel()), remain)
+
+                if take_new > 0:
+                    idx_new = idx_new[:take_new]
+                    idx_new_x = idx_new.to(new_x.device)
+
+                    parts_x.append(new_x.index_select(0, idx_new_x).to(self.buffer.device))
+                    parts_y.append(new_y.index_select(0, idx_new_x.to(new_y.device)).to(self.buffer.device))
+
+                    if new_logits is not None:
+                        parts_logits.append(
+                            new_logits.index_select(0, idx_new_x.to(new_logits.device)).to(self.buffer.device)
+                        )
+
+                    parts_task.append(torch.full((take_new,), int(self.current_task), dtype=torch.long, device=self.buffer.device))
+
+        if not parts_x:
+            return
+
+        packed_x = torch.cat(parts_x, dim=0)[:budget]
+        packed_y = torch.cat(parts_y, dim=0).long()[:budget]
+
+        packed_logits = None
+        if parts_logits:
+            packed_logits = torch.cat(parts_logits, dim=0)[:budget]
+
+        packed_task = None
+        if parts_task:
+            packed_task = torch.cat(parts_task, dim=0).long()[:budget]
+
+        # Reset protected region.
+        self.buffer.set_protected_size(budget)
+        self.buffer._protected_filled = 0
+
+        try:
+            if packed_logits is not None:
+                self.buffer.add_data_protected(examples=packed_x, labels=packed_y, logits=packed_logits)
+            else:
+                self.buffer.add_data_protected(examples=packed_x, labels=packed_y)
+        except TypeError:
+            self.buffer.add_data_protected(examples=packed_x, labels=packed_y)
+
+        # Manually restore logits if ProtectedBuffer does not accept logits.
+        if packed_logits is not None:
+            if not hasattr(self.buffer, "logits") or self.buffer.logits is None or self.buffer.logits.numel() == 0:
+                self.buffer.logits = torch.zeros(
+                    int(self.buffer.buffer_size),
+                    packed_logits.size(1),
+                    dtype=packed_logits.dtype,
+                    device=self.buffer.device,
+                )
+
+            self.buffer.logits[:packed_logits.size(0)] = packed_logits.to(self.buffer.device)
+
+        if packed_task is not None and hasattr(self.buffer, "task_labels"):
+            self.buffer.task_labels[:packed_task.size(0)] = packed_task.to(self.buffer.device)
+
+        if self._rded_debug:
+            uniq, cnt = torch.unique(packed_y.detach().cpu(), return_counts=True)
+            counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
+            print(
+                "[ErRDED-DEBUG] adaptive RDED protected rebuild:",
+                f"budget={budget}",
+                f"filled={packed_x.size(0)}",
+                f"counts_head={list(counts.items())[:20]}",
+                flush=True,
+            )
 
 
 
-    def end_task(self, dataset) -> None:
-        device = next(self.net.parameters()).device
+    def _add_rded_current_task_to_protected_buffer(self, dataset, device: torch.device) -> None:
+        """
+        Distill the just-finished task with RDED and write the resulting cropped/RDED images
+        into the protected part of the buffer. No raw not_aug_inputs are stored here.
+        """
+        if self._rded is None:
+            raise RuntimeError("RDED distiller was not initialized.")
 
         try:
             raw_ds = self._extract_indexable_train_ds(dataset)
@@ -764,172 +1598,218 @@ class ErRDED(Er):
         except Exception:
             pass
 
+        # IMPORTANT:
+        # Keep a Mammoth-label version for adaptive quota / buffer rebuild.
+        distill_ds_mammoth = distill_ds
+        current_classes_mammoth = self._seen_classes(distill_ds_mammoth, device)
+        current_classes_mammoth = sorted(int(c) for c in current_classes_mammoth)
+
+        # Use a separate RDED-label version only for RDED distillation.
+        distill_ds_rded = distill_ds_mammoth
+
         if self._tinyimg_cur_to_rded is not None and not self._rded_identity:
-            cur_labels = self._seen_classes(distill_ds, device)
-            self._ensure_tinyimg_mapping(distill_ds, device, cur_labels)
-            distill_ds = self._LabelMapDataset(distill_ds, self._tinyimg_cur_to_rded)
+            self._ensure_tinyimg_mapping(distill_ds_mammoth, device, current_classes_mammoth)
+            distill_ds_rded = self._LabelMapDataset(distill_ds_mammoth, self._tinyimg_cur_to_rded)
             tinyimg_label_map = True
 
-        per_class = int(self._rded_per_class)
+        old_x, old_y, old_logits, old_task_labels = self._get_old_protected_pack()
+
+        current_classes = current_classes_mammoth
+
+        if self._rded_adaptive_quota:
+            budget = self._get_rded_protected_budget()
+
+            old_classes = []
+            if old_y is not None and old_y.numel() > 0:
+                old_classes = [int(c) for c in torch.unique(old_y.detach().cpu()).tolist()]
+
+            seen_after = sorted(set(old_classes).union(current_classes))
+            target_counts = self._adaptive_target_counts(seen_after, budget)
+
+            per_class = max([target_counts.get(c, 0) for c in current_classes] + [0])
+        else:
+            target_counts = None
+            per_class = int(self._rded_per_class)
+
         if per_class <= 0:
-            try:
-                super().end_task(dataset)
-            except Exception:
-                pass
             return
 
-        seen = self._seen_classes(distill_ds, device)
-
-        if self._rded_identity:
-            target_classes = sorted(set(int(c) for c in seen)) if seen else []
-            xs_list, ys_list = [], []
-            if target_classes:
-                class_counts = {c: 0 for c in target_classes}
-                loader_real = DataLoader(distill_ds, batch_size=128, shuffle=True, num_workers=0)
-                for xb, yb in loader_real:
-                    for xi, yi in zip(xb, yb):
-                        ci = int(yi.item()) if torch.is_tensor(yi) else int(yi)
-                        if ci not in class_counts:
-                            continue
-                        if class_counts[ci] >= per_class:
-                            continue
-                        xs_list.append(xi)
-                        ys_list.append(ci)
-                        class_counts[ci] += 1
-                    if all(v >= per_class for v in class_counts.values()):
-                        break
-            else:
-                n_take = min(len(distill_ds), per_class)
-                for i in range(n_take):
-                    xi, yi = distill_ds[i]
-                    xs_list.append(xi)
-                    ys_list.append(int(yi.item()) if torch.is_tensor(yi) else int(yi))
-            if not xs_list:
-                try:
-                    super().end_task(dataset)
-                except Exception:
-                    pass
-                return
-            xs = torch.stack(xs_list, dim=0)
-            ys = torch.tensor(ys_list, dtype=torch.long)
-        else:
-            was_training = self.net.training
-            self.net.eval()
-
-            current_teacher_full = copy.deepcopy(self.net).to(device)
-            current_teacher_full.eval()
-            for p in current_teacher_full.parameters():
-                p.requires_grad = False
-
-            if isinstance(current_teacher_full, nn.Sequential) and isinstance(current_teacher_full[0], _DatasetNormToImageNetNorm):
-                current_teacher_rded = current_teacher_full[1]
-            else:
-                current_teacher_rded = current_teacher_full
-
-            current_teacher_rded.eval()
-            for p in current_teacher_rded.parameters():
-                p.requires_grad = False
-
+        rded_teacher = self._make_current_model_rded_scorer(device)
+        self._rded.cfg["teacher_model"] = rded_teacher
+        try:
             synth_ds = self._rded.distill(
-                distill_ds,
+                distill_ds_rded,
                 per_class=per_class,
                 device=str(device),
-                teacher_model=current_teacher_rded,
+            )
+        finally:
+            self._rded.cfg.pop("teacher_model", None)
+            del rded_teacher
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        if len(synth_ds) == 0:
+            return
+
+        xs = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
+        ys = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
+
+        if tinyimg_label_map and self._tinyimg_rded_to_cur is not None:
+            ys = self._tinyimg_rded_to_cur[ys]
+            if int((ys < 0).any().item()):
+                raise RuntimeError("TinyImageNet: some distilled labels could not be mapped back to current ids.")
+
+        # Match Mammoth dataset resolution if the RDED backend returned a different size.
+        try:
+            sample = raw_ds[0]
+            if isinstance(sample, (tuple, list)) and len(sample) >= 1:
+                sample_x = sample[0]
+            elif isinstance(sample, dict):
+                sample_x = sample.get("input") or sample.get("data") or sample.get("x") or sample.get("image")
+            else:
+                sample_x = sample
+            if isinstance(sample_x, torch.Tensor) and sample_x.dim() == 3 and xs.dim() == 4:
+                H, W = sample_x.shape[-2], sample_x.shape[-1]
+                if xs.shape[-2] != H or xs.shape[-1] != W:
+                    xs = F.interpolate(xs, size=(H, W), mode="bilinear", align_corners=False)
+        except Exception:
+            pass
+
+        current_filled = int(getattr(self.buffer, "_protected_filled", 0))
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+
+        if self._rded_adaptive_quota:
+            write_n = int(xs.size(0))
+        else:
+            free = max(0, capacity - current_filled)
+            if free <= 0:
+                if self._rded_debug:
+                    print("[ErRDED-DEBUG] protected buffer is full; skipping new RDED samples.")
+                return
+
+            write_n = min(int(xs.size(0)), free)
+            if write_n < xs.size(0) and self._rded_debug:
+                print(f"[ErRDED-DEBUG] truncating RDED samples {xs.size(0)} -> {write_n} due to protected capacity.")
+
+        xs = xs[:write_n].detach()
+        ys = ys[:write_n].detach().long()
+
+        # Store DER targets from the current model on the RDED images.
+        was_training = self.net.training
+        self.net.eval()
+        logits_chunks = []
+        with torch.no_grad():
+            bs = int(getattr(self.args, "batch_size", 128) or 128)
+            for st in range(0, write_n, bs):
+                xb_raw = xs[st:st + bs].to(device, non_blocking=True)
+                xb = apply_transform(xb_raw, transform=self.transform)
+                out = self._forward_unbiased(xb).detach()
+                logits_chunks.append(out)
+            logits_add = torch.cat(logits_chunks, dim=0) if logits_chunks else torch.empty(0, device=device)
+            if self.current_task > 0 and logits_add.numel() > 0:
+                logits_add = self._xder_update_logits(
+                    logits_add,
+                    logits_add,
+                    ys.to(device),
+                    0,
+                    self.current_task,
+                )
+        self.net.train(was_training)
+
+        xs_add = xs.to(self.buffer.device, non_blocking=True)
+        ys_add = ys.to(self.buffer.device, non_blocking=True)
+        logits_add = logits_add.to(self.buffer.device, non_blocking=True)
+
+        if self._rded_adaptive_quota:
+            self._rebuild_protected_with_targets(
+                old_x=old_x,
+                old_y=old_y,
+                old_logits=old_logits,
+                old_task_labels=old_task_labels,
+                new_x=xs_add,
+                new_y=ys_add,
+                new_logits=logits_add,
+                target_counts=target_counts,
+                device=device,
+            )
+            return
+
+        target_protected = current_filled + write_n
+        if hasattr(self.buffer, "set_protected_size"):
+            self.buffer.set_protected_size(target_protected)
+
+        # Prefer the protected-buffer API. Some versions do not accept logits,
+        # so write logits manually after adding examples/labels.
+        try:
+            self.buffer.add_data_protected(examples=xs_add, labels=ys_add, logits=logits_add)
+        except TypeError:
+            self.buffer.add_data_protected(examples=xs_add, labels=ys_add)
+
+        if not hasattr(self.buffer, "logits") or self.buffer.logits is None or self.buffer.logits.numel() == 0:
+            self.buffer.logits = torch.zeros(
+                capacity,
+                logits_add.size(1),
+                device=self.buffer.device,
+                dtype=logits_add.dtype,
+            )
+        elif self.buffer.logits.size(1) != logits_add.size(1):
+            new_logits = torch.zeros(
+                capacity,
+                logits_add.size(1),
+                device=self.buffer.device,
+                dtype=logits_add.dtype,
+            )
+            keep = min(self.buffer.logits.size(0), new_logits.size(0))
+            keep_c = min(self.buffer.logits.size(1), new_logits.size(1))
+            new_logits[:keep, :keep_c] = self.buffer.logits[:keep, :keep_c].to(new_logits.device)
+            self.buffer.logits = new_logits
+
+        self.buffer.logits[current_filled:target_protected] = logits_add[:write_n]
+
+        if hasattr(self.buffer, "task_labels"):
+            self.buffer.task_labels[current_filled:target_protected] = int(self.current_task)
+
+        if self._rded_debug:
+            uniq, cnt = torch.unique(ys_add.detach().cpu(), return_counts=True)
+            counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
+            print(
+                f"[ErRDED-DEBUG] added RDED protected samples={write_n} "
+                f"protected={target_protected}/{capacity} counts={counts}"
             )
 
-            if was_training:
-                self.net.train()
-            if len(synth_ds) == 0:
-                try:
-                    super().end_task(dataset)
-                except Exception:
-                    pass
-                return
-            xs = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
-            ys = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
-            if tinyimg_label_map and self._tinyimg_rded_to_cur is not None:
-                ys = self._tinyimg_rded_to_cur[ys]
-                if int((ys < 0).any().item()):
-                    raise RuntimeError("TinyImageNet: some distilled labels could not be mapped back to current ids.")
 
-            try:
-                sample = raw_ds[0]
-                if isinstance(sample, (tuple, list)) and len(sample) >= 1:
-                    sample_x = sample[0]
-                elif isinstance(sample, dict):
-                    sample_x = sample.get("input") or sample.get("data") or sample.get("x") or sample.get("image")
-                else:
-                    sample_x = sample
-                if isinstance(sample_x, torch.Tensor) and sample_x.dim() == 3 and xs.dim() == 4:
-                    H, W = sample_x.shape[-2], sample_x.shape[-1]
-                    if xs.shape[-2] != H or xs.shape[-1] != W:
-                        xs = F.interpolate(xs, size=(H, W), mode="bilinear", align_corners=False)
-            except Exception:
-                pass
 
-        xs_add = xs.detach().to(self.buffer.device, non_blocking=True)
-        ys_add = ys.detach().to(self.buffer.device, non_blocking=True)
 
-        current_filled = getattr(self.buffer, "_protected_filled", 0)
-        target_protected = current_filled + xs_add.shape[0]
-        if target_protected > self.buffer.buffer_size:
-            if self._rded_debug:
-                print(f"[ErRDED-DEBUG] protected region ({target_protected}) exceeds buffer size ({self.buffer.buffer_size}); clamping.")
-            target_protected = self.buffer.buffer_size
-        self.buffer.set_protected_size(target_protected)
+    def end_task(self, dataset) -> None:
+        device = next(self.net.parameters()).device
+        was_training = self.net.training
 
-        perm = torch.randperm(xs_add.shape[0], device=xs_add.device)
-        xs_add = xs_add[perm]
-        ys_add = ys_add[perm]
+        if self._store_raw_replay:
+            # Optional ablation only: keep the previous raw-XDER path.
+            self._xder_reduce_old_buffer()
+            self._xder_add_current_task_to_buffer(dataset, device)
+        else:
+            # Main path: store RDED distilled/cropped images in the protected buffer.
+            self._add_rded_current_task_to_protected_buffer(dataset, device)
 
-        self.buffer.add_data_protected(examples=xs_add, labels=ys_add)
-        wrote = min(xs_add.shape[0], target_protected - current_filled)
+        self._xder_update_future_past_logits(device)
 
-        class_ids = torch.unique(ys_add).tolist()
+        if int(getattr(self, "_balance_steps", 0)) > 0:
+            self._consolidate_buffer(device)
+
+        self.update_counter = torch.zeros(int(getattr(self.args, "buffer_size", 0) or 0), device=self.buffer.device)
+        self.net.train(was_training)
+
         if self._rded_debug:
-            print(f"[ErRDED-DEBUG] end_task: protected_wrote={wrote} xs={tuple(xs_add.shape)} classes={sorted(set(int(c) for c in class_ids))} buffer_len={len(self.buffer)} protected_size={self.buffer.protected_size} filled={getattr(self.buffer, '_protected_filled', None)}")
             try:
-                def _counts(t: torch.Tensor):
-                    if t is None or t.numel() == 0:
-                        return {}
-                    uniq, cnt = torch.unique(t, return_counts=True)
-                    return {int(k): int(v) for k, v in zip(uniq, cnt)}
-
-                total_filled = len(self.buffer)
-                prot_filled = min(getattr(self.buffer, "_protected_filled", 0), self.buffer.protected_size)
-
                 labels_tensor = getattr(self.buffer, "labels", None)
                 if labels_tensor is not None:
-                    labels_cpu = labels_tensor.detach().cpu()
-                    prot_counts = _counts(labels_cpu[:prot_filled])
-                    unprot_counts = _counts(labels_cpu[self.buffer.protected_size:total_filled])
-                    print(f"[ErRDED-DEBUG] counts: protected={prot_counts} unprotected={unprot_counts}")
+                    labels_cpu = labels_tensor[:len(self.buffer)].detach().cpu()
+                    uniq, cnt = torch.unique(labels_cpu, return_counts=True)
+                    counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
+                    prot = int(getattr(self.buffer, "_protected_filled", getattr(self.buffer, "protected_size", 0)))
+                    print(f"[ErRDED-DEBUG] buffer counts={counts} buffer_len={len(self.buffer)} protected_filled={prot}")
             except Exception as e:
                 print(f"[ErRDED-DEBUG] count computation failed: {e}")
-
-        if not self._rded_identity and "current_teacher_full" in locals():
-            self._teacher_model = current_teacher_full
-        else:
-            was_training = self.net.training
-            self.net.eval()
-            self._teacher_model = copy.deepcopy(self.net).to(device)
-            self._teacher_model.eval()
-            for p in self._teacher_model.parameters():
-                p.requires_grad = False
-            if was_training:
-                self.net.train()
-
-        try:
-            if hasattr(self.dataset, "get_offsets"):
-                _, end_c = self.dataset.get_offsets(getattr(self, "current_task", 0))
-                self._teacher_seen_end = int(end_c)
-            else:
-                self._teacher_seen_end = (int(getattr(self, "current_task", 0)) + 1) * 10
-        except Exception:
-            self._teacher_seen_end = None
-
-        if self._rded_debug:
-            print(f"[ErRDED-DEBUG] updated KD teacher snapshot from current CL model; teacher_seen_end={self._teacher_seen_end}")
 
         try:
             super().end_task(dataset)
@@ -940,136 +1820,87 @@ class ErRDED(Er):
         kwargs.pop("task_id", None)
 
         device = self._get_device()
-        real_inputs, real_labels = inputs, labels
-        
-
-        real_batch_size = real_inputs.shape[0]
-
-        if self._rded_debug:
-            teacher = self._get_teacher_model(device)
-            with torch.no_grad():
-                logits = teacher(real_inputs)
-                cur_to_rded = self._tinyimg_cur_to_rded.to(device)
-                uniq = torch.unique(real_labels).long()
-                missing = uniq[cur_to_rded[uniq] < 0]
-
-                print(f"[DBG MAP_COVER] mapped_n={int((cur_to_rded>=0).sum())} "
-                    f"batch_uniq_minmax=({int(uniq.min())},{int(uniq.max())}) "
-                    f"missing_n={int(missing.numel())} "
-                    f"missing_head={missing[:10].tolist()}")
-
-                if missing.numel() > 0:
-                    print("[DBG STREAM_TEACHER] skip: mapping not ready for this batch")
-                    teacher_probe_done = True 
-                cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
-                if cur_ids.numel() != 0:
-                    rded_ids = cur_to_rded[cur_ids]
-                    logits_sub = logits.index_select(1, rded_ids)
-                    pred_cur = cur_ids[logits_sub.argmax(dim=1)]
-                    acc = (pred_cur == real_labels).float().mean().item()
-                    print(f"[DBG STREAM_TEACHER] acc={acc*100:.2f}% y_minmax=({int(real_labels.min())},{int(real_labels.max())}) "
-                        f"pred_minmax=({int(pred_cur.min())},{int(pred_cur.max())})")
-
-        # CE on current stream
         self.opt.zero_grad(set_to_none=True)
-        outputs_real = self.net(real_inputs)
-        ce_loss = self.loss(outputs_real, real_labels)
-        ce_loss.backward()
+        logits = self._forward_unbiased(inputs)
+        labels = labels.long()
+
+        start, end = int(self.n_past_classes), int(self.n_seen_classes)
+        local_labels = labels - start
+        if start >= 0 and end > start and bool(((local_labels >= 0) & (local_labels < (end - start))).all()):
+            loss = self.loss(logits[:, start:end], local_labels)
+        else:
+            loss = self.loss(logits, labels)
+
+        buf_outputs = None
+        buf_labels = None
+        if not self.buffer.is_empty() and hasattr(self.buffer, "logits"):
+            batch = self.buffer.get_data(
+                int(getattr(self.args, "minibatch_size", 128)),
+                transform=self.transform,
+                return_index=True,
+                device=device,
+            )
+            if len(batch) >= 4:
+                buf_idx, buf_inputs, buf_labels, buf_logits = batch[0], batch[1], batch[2].long(), batch[3]
+                buf_outputs = self._forward_unbiased(buf_inputs)
+                loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
+
+                if int(self.n_past_classes) > 0:
+                    past_mask = buf_labels < int(self.n_past_classes)
+                    if bool(past_mask.any()):
+                        loss = loss + self._replay_ce_weight * self.loss(
+                            buf_outputs[past_mask, :int(self.n_past_classes)],
+                            buf_labels[past_mask],
+                        )
+
+                with torch.no_grad():
+                    chosen = torch.div(buf_labels, int(self.cpt), rounding_mode="floor") < int(self.current_task)
+                    if bool(chosen.any()):
+                        idx_dev = buf_idx[chosen].to(self.update_counter.device)
+                        self.update_counter[idx_dev] += 1
+                        keep = torch.rand_like(idx_dev.float()) * self.update_counter[idx_dev] < 1
+                        if bool(keep.any()):
+                            chosen_idx = torch.nonzero(chosen, as_tuple=False).view(-1)[keep]
+                            updated = self._xder_update_logits(
+                                buf_logits[chosen_idx],
+                                buf_outputs.detach()[chosen_idx],
+                                buf_labels[chosen_idx],
+                                self.current_task,
+                                self.n_tasks - self.current_task,
+                            )
+                            self.buffer.logits[buf_idx[chosen_idx].to(self.buffer.device)] = updated.to(self.buffer.device)
+                            if hasattr(self.buffer, "task_labels"):
+                                self.buffer.task_labels[buf_idx[chosen_idx].to(self.buffer.device)] = int(self.current_task)
+
+        if self._future_constraint and int(self.current_task) < int(self.n_tasks) - 1:
+            bad_head = logits[:, int(self.n_seen_classes):]
+            good_head = logits[:, start:end]
+            if buf_outputs is not None and buf_labels is not None:
+                buf_task = torch.div(buf_labels, int(self.cpt), rounding_mode="floor")
+                split_outputs = torch.stack(buf_outputs.split(int(self.cpt), 1), 1)
+                valid_task = (buf_task >= 0) & (buf_task < split_outputs.size(1))
+                if bool(valid_task.any()):
+                    buf_good = split_outputs[torch.arange(buf_outputs.size(0), device=device)[valid_task], buf_task[valid_task]]
+                    good_head = torch.cat([good_head, buf_good], dim=0)
+                    bad_head = torch.cat([bad_head, buf_outputs[valid_task, int(self.n_seen_classes):]], dim=0)
+            if bad_head.numel() > 0 and good_head.numel() > 0:
+                constr = bad_head.max(1).values + self._constr_margin - good_head.max(1).values
+                mask = constr > 0
+                if bool(mask.any()):
+                    loss = loss + self._constr_eta * constr[mask].mean()
+
+        if self._past_constraint and int(self.current_task) > 0 and start > 0 and end > start:
+            probs = F.softmax(logits[:, :end], dim=1)
+            bad_head = probs[:, :start]
+            good_head = probs[:, start:end]
+            constr = bad_head.max(1).values.detach() + self._constr_margin - good_head.max(1).values
+            mask = constr > 0
+            if bool(mask.any()):
+                loss = loss + self._constr_eta * constr[mask].mean()
+
+        loss.backward()
         self.opt.step()
-
-        # replay kd step
-        kd_loss_mean = None
-        if self._kd_enabled and hasattr(self.buffer, "get_data_by_index") and not self.buffer.is_empty():
-            teacher = self._get_teacher_model(device)
-            if teacher is not None and int(self._rded_replay_steps) > 0:
-                steps = int(self._rded_replay_steps)
-                bs = int(self._rded_replay_bs) if int(self._rded_replay_bs) > 0 else int(self.args.minibatch_size)
-                kd_losses: List[torch.Tensor] = []
-                teacher_probe_done = False
-                prot_filled = min(getattr(self.buffer, "_protected_filled", 0), getattr(self.buffer, "protected_size", 0))
-                if prot_filled > 0:
-                    bs = max(1, int(bs))
-                    idx_all = torch.arange(prot_filled)
-                    for _ in range(steps):
-                        if prot_filled > 1:
-                            idx_pass = idx_all[torch.randperm(prot_filled)]
-                        else:
-                            idx_pass = idx_all
-                        for start in range(0, prot_filled, bs):
-                            idx = idx_pass[start:start + bs]
-                            if idx.numel() == 0:
-                                continue
-                            pin_batch = self.buffer.get_data_by_index(idx.tolist(), transform=None, device=device)
-                            mix_inputs = pin_batch[0]
-                            if self._rded_replay_transform is not None:
-                                mix_inputs = apply_transform(mix_inputs, transform=self._rded_replay_transform)
-
-                            if self._rded_debug and not teacher_probe_done and len(pin_batch) >= 2:
-                                try:
-                                    probe_y = pin_batch[1].to(device)
-                                    with torch.no_grad():
-                                        logits_rded = teacher(mix_inputs)
-                                        if self._tinyimg_cur_to_rded is not None and logits_rded.dim() == 2 and logits_rded.size(1) == 200:
-                                            cur_to_rded = self._tinyimg_cur_to_rded.to(device=device)
-                                            cur_ids = torch.nonzero(cur_to_rded >= 0, as_tuple=False).view(-1)
-                                            rded_ids = cur_to_rded[cur_ids]
-                                            logits_sub = logits_rded.index_select(1, rded_ids)
-                                            pred_sub = logits_sub.argmax(dim=1)
-                                            pred_cur = cur_ids[pred_sub]
-                                            acc = float((pred_cur == probe_y).float().mean().item())
-
-                                            full_pred_rded = logits_rded.argmax(dim=1)
-                                            in_subset = torch.isin(full_pred_rded, rded_ids).float().mean().item()
-                                            print(f"[DBG MAP] teacher_full_top1_in_subset={in_subset*100:.2f}%")
-
-                                            rded_to_cur = torch.full((200,), -1, device=device, dtype=torch.long)
-                                            rded_to_cur[rded_ids] = cur_ids
-
-                                            full_pred_cur = rded_to_cur[full_pred_rded]
-                                            mask = full_pred_cur >= 0
-                                            acc_full = ((full_pred_cur[mask] == probe_y[mask]).float().mean().item() if mask.any() else float("nan"))
-                                            print(f"[DBG MAP] teacher_full_top1_acc_on_subset={acc_full*100:.2f}% (only where top1 in subset)")
-
-                                            print(
-                                                "[ErRDED-DEBUG] teacher vs replay labels (mapped):",
-                                                f"acc={acc*100.0:.2f}%",
-                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
-                                                f"pred_min/max=({int(pred_cur.min())},{int(pred_cur.max())})",
-                                            )
-                                        else:
-                                            pred_raw = logits_rded.argmax(dim=1)
-                                            acc = float((pred_raw == probe_y).float().mean().item())
-                                            print(
-                                                "[ErRDED-DEBUG] teacher vs replay labels (raw):",
-                                                f"acc={acc*100.0:.2f}%",
-                                                f"y_min/max=({int(probe_y.min())},{int(probe_y.max())})",
-                                                f"pred_min/max=({int(pred_raw.min())},{int(pred_raw.max())})",
-                                            )
-
-                                except Exception as e:
-                                    print(f"[ErRDED-DEBUG] KD teacher top1 probe failed: {e}")
-                                teacher_probe_done = True
-
-                            mix_inputs = self._mix_aug(mix_inputs)
-
-                            self.opt.zero_grad(set_to_none=True)
-                            kd_step = self._compute_kd_loss(mix_inputs, self._kd_temperature, teacher=teacher)
-                            if kd_step is None:
-                                break
-                            (self._kd_loss_weight * kd_step).backward()
-                            self.opt.step()
-                            kd_losses.append(kd_step.detach())
-
-                if kd_losses:
-                    kd_loss_mean = torch.stack(kd_losses).mean()
-
-        if self._store_raw_replay:
-            self.buffer.add_data(examples=not_aug_inputs, labels=real_labels[:real_batch_size])
-
-        loss_out = ce_loss.detach()
-        if kd_loss_mean is not None:
-            loss_out = loss_out + float(self._kd_loss_weight) * kd_loss_mean
-        return float(loss_out.item())
+        return float(loss.detach().item())
 
     def _mix_aug(self, images: torch.Tensor) -> torch.Tensor:
         """

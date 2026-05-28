@@ -36,6 +36,8 @@ class RDEDDistiller:
     # returns tensordataset(images, labels) on cpu, contiguous, ready for replay buffer
     def distill(self, dataset, per_class, device: Optional[str]=None, teacher_model: Optional[torch.nn.Module]=None) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if teacher_model is not None:
+            self.cfg["teacher_model"] = teacher_model
         print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
         x, y = self._gather(dataset, device)
         print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
@@ -56,7 +58,7 @@ class RDEDDistiller:
                     x_min = x_max = x_mean = None
                 print(f"[RDED-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
             with torch.enable_grad():
-                x_s, y_s = self.backend(x, y, per_class, self.cfg, device, teacher_model=teacher_model)
+                x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
             if bool(self.cfg.get("debug", False)):
                 try:
                     xs_min = float(x_s.min())
@@ -349,7 +351,7 @@ class RDEDDistiller:
 
         
     def _wrap_backend(self, fn: Callable) -> Callable:
-        def call(x, y, per_class, cfg, device, teacher_model=None):
+        def call(x, y, per_class, cfg, device):
             print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
             for k in (
@@ -372,6 +374,8 @@ class RDEDDistiller:
                 "use_soft_labels",
                 "kd_temp",
                 "selector_bs",
+                "teacher_model",
+                "return_raw_selected",
             ):
                 if k in cfg:
                     extra[k] = cfg[k]
@@ -385,7 +389,6 @@ class RDEDDistiller:
                 augment=cfg.get("augment", True),
                 seed=cfg.get("seed", 1),
                 device=device,
-                teacher_model=teacher_model,
                 **extra,
             )
         return call
