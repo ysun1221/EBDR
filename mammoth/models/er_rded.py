@@ -165,10 +165,228 @@ class _CurrentModelRDEDScorer(nn.Module):
 class ErRDED(Er):
     NAME = "er_rded"
 
+    def _stage2_slca_classifier_alignment(self, device: torch.device) -> None:
+        if self._slca_class_means is None or self._slca_class_vars is None:
+            return
+
+        seen_classes = int(self.n_seen_classes)
+        if seen_classes <= 0:
+            return
+
+        ca_epochs = int(self._slca_ca_epochs)
+        if ca_epochs <= 0:
+            return
+
+        num_sampled = int(self._slca_num_sampled_pcls)
+        ca_lr = float(self._slca_ca_lr)
+
+        if self._rded_debug:
+            print(
+                "[SLCA-CA START]",
+                f"seen_classes={seen_classes}",
+                f"num_sampled={num_sampled}",
+                f"ca_epochs={ca_epochs}",
+                f"ca_lr={ca_lr}",
+                flush=True,
+            )
+
+        net = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+
+        old_requires_grad = {}
+        for name, p in net.named_parameters():
+            old_requires_grad[name] = p.requires_grad
+            p.requires_grad_(False)
+
+        head_module = None
+        if hasattr(net, "head"):
+            head_module = net.head
+        elif hasattr(net, "classifier"):
+            head_module = net.classifier
+        elif hasattr(net, "fc"):
+            head_module = net.fc
+
+        if head_module is None:
+            raise RuntimeError("Cannot find head module for SLCA CA.")
+
+        for p in head_module.parameters():
+            p.requires_grad_(True)
+
+        opt = torch.optim.SGD(
+            [p for p in head_module.parameters() if p.requires_grad],
+            lr=ca_lr,
+            momentum=0.9,
+            weight_decay=float(getattr(self.args, "optim_wd", 0.0)),
+        )
+
+        was_training = self.net.training
+        self.net.eval()
+        head_module.train()
+
+        means = self._slca_class_means[:seen_classes].to(device)
+        vars_ = self._slca_class_vars[:seen_classes].to(device).clamp_min(1e-4)
+
+        for _ in range(ca_epochs):
+            sampled_feats = []
+            sampled_labels = []
+
+            for c in range(seen_classes):
+                eps = torch.randn(num_sampled, means.size(1), device=device)
+                feats = means[c].unsqueeze(0) + eps * torch.sqrt(vars_[c]).unsqueeze(0)
+                sampled_feats.append(feats)
+                sampled_labels.append(
+                    torch.full((num_sampled,), c, dtype=torch.long, device=device)
+                )
+
+            sampled_feats = torch.cat(sampled_feats, dim=0)
+            sampled_labels = torch.cat(sampled_labels, dim=0)
+
+            perm = torch.randperm(sampled_feats.size(0), device=device)
+            sampled_feats = sampled_feats[perm]
+            sampled_labels = sampled_labels[perm]
+
+            bs = 256
+            for st in range(0, sampled_feats.size(0), bs):
+                feat_b = sampled_feats[st:st + bs]
+                label_b = sampled_labels[st:st + bs]
+
+                logits = self._slca_head_forward(feat_b)
+                loss = F.cross_entropy(logits[:, :seen_classes], label_b)
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+
+        for name, p in net.named_parameters():
+            if name in old_requires_grad:
+                p.requires_grad_(old_requires_grad[name])
+
+        self.net.train(was_training)
+
+        if self._rded_debug:
+            print("[SLCA-CA] finished", f"seen_classes={seen_classes}", flush=True)
+
+    def _slca_head_forward(self, feats: torch.Tensor) -> torch.Tensor:
+        net = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        if hasattr(net, "head"):
+            return net.head(feats)
+        if hasattr(net, "classifier"):
+            return net.classifier(feats)
+        if hasattr(net, "fc"):
+            return net.fc(feats)
+        raise RuntimeError("Cannot find classifier head for SLCA CA.")
+
+    def _compute_slca_stats_current_task(self, dataset, device: torch.device) -> None:
+        raw_ds = self._extract_indexable_train_ds(dataset)
+        ds = self._XYDataset(raw_ds)
+
+        try:
+            if hasattr(self.dataset, "get_offsets"):
+                start_c, end_c = self.dataset.get_offsets(getattr(self, "current_task", None))
+                max_local = end_c - start_c - 1
+                seen_local = self._seen_classes(ds, device)
+                if seen_local and max(seen_local) <= max_local:
+                    ds = self._LabelOffsetDataset(ds, offset=start_c)
+        except Exception:
+            pass
+
+        current_classes = self._seen_classes(ds, device)
+        if not current_classes:
+            return
+
+        total_classes = int(getattr(self.dataset, "N_CLASSES", 0) or self.n_seen_classes)
+        if total_classes <= 0:
+            total_classes = int(self.n_seen_classes)
+
+        was_training = self.net.training
+        self.net.eval()
+        feats_by_class = {int(c): [] for c in current_classes}
+        loader = DataLoader(ds, batch_size=64, shuffle=False, num_workers=0)
+
+        with torch.no_grad():
+            for xb, yb in loader:
+                xb = xb.to(device, non_blocking=True)
+                yb = yb.long().to(device)
+                xb = apply_transform(xb, transform=self.transform)
+                feats = self._extract_features_for_slca(xb).detach().float().cpu()
+                for f, y in zip(feats, yb.detach().cpu()):
+                    c = int(y.item())
+                    if c in feats_by_class:
+                        feats_by_class[c].append(f)
+
+        self.net.train(was_training)
+
+        first_feats = None
+        for xs in feats_by_class.values():
+            if xs:
+                first_feats = torch.stack(xs, dim=0)
+                break
+        if first_feats is None:
+            return
+
+        feat_dim = int(first_feats.size(1))
+        self._slca_feature_dim = feat_dim
+
+        if self._slca_class_means is None:
+            self._slca_class_means = torch.zeros(total_classes, feat_dim, dtype=torch.float32)
+            self._slca_class_vars = torch.ones(total_classes, feat_dim, dtype=torch.float32) * 1e-4
+        elif self._slca_class_means.size(0) < total_classes:
+            old_c = self._slca_class_means.size(0)
+            new_means = torch.zeros(total_classes, feat_dim, dtype=torch.float32)
+            new_vars = torch.ones(total_classes, feat_dim, dtype=torch.float32) * 1e-4
+            new_means[:old_c] = self._slca_class_means
+            new_vars[:old_c] = self._slca_class_vars
+            self._slca_class_means = new_means
+            self._slca_class_vars = new_vars
+
+        for c, xs in feats_by_class.items():
+            if not xs:
+                continue
+            x = torch.stack(xs, dim=0).float()
+            self._slca_class_means[c] = x.mean(dim=0)
+            if x.size(0) > 1:
+                self._slca_class_vars[c] = x.var(dim=0, unbiased=True).clamp_min(1e-4)
+            else:
+                self._slca_class_vars[c] = torch.ones(feat_dim) * 1e-4
+
+        if self._rded_debug:
+            print(
+                "[SLCA-STATS]",
+                f"classes={current_classes[:3]}...{current_classes[-3:]}",
+                f"feat_dim={feat_dim}",
+                flush=True,
+            )
+
+    def _extract_features_for_slca(self, inputs: torch.Tensor) -> torch.Tensor:
+        net = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        try:
+            feats = net(inputs, returnt="features")
+        except TypeError:
+            if hasattr(net, "features"):
+                feats = net.features(inputs)
+            elif hasattr(net, "forward_features"):
+                feats = net.forward_features(inputs)
+            else:
+                raise RuntimeError("Cannot extract features for SLCA from this backbone.")
+        if isinstance(feats, (tuple, list)):
+            feats = feats[0]
+        if feats.dim() == 3:
+            feats = feats[:, 0]
+        return feats
+
     @staticmethod
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+        g.add_argument("--rded_paper_loss_weight", type=float, default=0.0)
+        g.add_argument("--rded_paper_loss_temp", type=float, default=2.0)
+        
+        g.add_argument("--rded_use_slca_ca", type=int, default=0)
+        g.add_argument("--rded_slca_ca_epochs", type=int, default=5)
+        g.add_argument("--rded_slca_num_sampled_pcls", type=int, default=256)
+        g.add_argument("--rded_slca_ca_lr", type=float, default=None)
+        g.add_argument("--rded_use_slow_learner", type=int, default=0)
+        g.add_argument("--rded_backbone_lr", type=float, default=1e-4)
+        g.add_argument("--rded_head_lr", type=float, default=None)
         g.add_argument("--rded_adaptive_quota", type=int, default=0)
         g.add_argument("--rded_protected_budget", type=int, default=0)
         g.add_argument(
@@ -265,6 +483,10 @@ class ErRDED(Er):
                 sample_selection_strategy=strategy,
                 **extra,
             )
+
+        self._paper_loss_weight = float(getattr(args, "rded_paper_loss_weight", 0.0))
+        self._paper_loss_temp = float(getattr(args, "rded_paper_loss_temp", 2.0))
+        
         self._rded_adaptive_quota = bool(int(getattr(args, "rded_adaptive_quota", 0)))
         self._rded_protected_budget = int(getattr(args, "rded_protected_budget", 0))
         self._rded_store_raw_selected = bool(int(getattr(args, "rded_store_raw_selected", 0)))
@@ -272,7 +494,7 @@ class ErRDED(Er):
         self._rded_per_class = int(args.rded_per_class)
         self._rded_identity = bool(getattr(args, "rded_identity", False))
         self._rded_debug = bool(getattr(args, "rded_debug", False))
-        self._kd_enabled = False
+        self._kd_enabled = bool(int(getattr(args, "kd_replay", 0)))
         self._kd_on_replay_only = bool(getattr(args, "kd_on_replay_only", True))
         self._kd_temperature = float(getattr(args, "kd_temperature", 20.0))
         self._kd_mix_cfg = Namespace(
@@ -346,15 +568,23 @@ class ErRDED(Er):
                 args.rded_input_size = 64
         self._rded_replay_transform = self._build_rded_replay_transform()
 
+        self._slca_class_means = None
+        self._slca_class_vars = None
+        self._slca_feature_dim = None
+        self._slca_ca_epochs = int(getattr(args, "rded_slca_ca_epochs", 5))
+        self._slca_num_sampled_pcls = int(getattr(args, "rded_slca_num_sampled_pcls", 256))
+        ca_lr = getattr(args, "rded_slca_ca_lr", None)
+        if ca_lr is None:
+            ca_lr = getattr(args, "lr", 0.001)
+        self._slca_ca_lr = float(ca_lr)
+
         self._rded_input_bridge: Optional[_DatasetNormToImageNetNorm] = None
         self._rded_src_mean = None
         self._rded_src_std = None
-        if self._kd_enabled:
-            src_mean, src_std = self._infer_dataset_norm_stats()
-            if src_mean is not None and src_std is not None and not self._is_imagenet_stats(src_mean, src_std):
-                self._rded_src_mean, self._rded_src_std = tuple(src_mean), tuple(src_std)
-                self._rded_input_bridge = _DatasetNormToImageNetNorm(self._rded_src_mean, self._rded_src_std)
-                self.net = nn.Sequential(self._rded_input_bridge, self.net)
+        self._rded_src_mean = None
+        self._rded_src_std = None
+        self._rded_input_bridge = None
+
 
         cfg: Dict[str, Any] = dict(
             iters=int(args.rded_iters),
@@ -387,6 +617,9 @@ class ErRDED(Er):
             main_py_rel=args.rded_bridge_rel,
             backend=None,
         )
+
+        if int(getattr(args, "rded_use_slow_learner", 0)):
+            self._reset_optimizer_for_slow_learner()
 
     class _XYDataset(Dataset):
         def __init__(self, base):
@@ -1777,6 +2010,77 @@ class ErRDED(Er):
             )
 
 
+    def _copy_current_model_as_teacher(self, device: torch.device) -> None:
+        """
+        Save a frozen snapshot of the current model as the KD teacher.
+        This replaces the old pretrained/RDED teacher.
+        """
+        base = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        teacher = copy.deepcopy(base).to(device)
+        teacher.eval()
+
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+        self._teacher_model = teacher
+
+        if self._rded_debug:
+            print(
+                f"[ErRDED-DEBUG] updated current-model KD teacher after task {self.current_task}",
+                flush=True,
+            )
+
+    def _get_teacher_model(self, device: torch.device) -> Optional[nn.Module]:
+        """
+        Current-model KD teacher only.
+        No pretrained teacher, no RDED pretrained checkpoint.
+        """
+        if self._teacher_model is None:
+            return None
+
+        self._teacher_model = self._teacher_model.to(device)
+        self._teacher_model.eval()
+        return self._teacher_model
+
+    def _compute_current_model_kd_loss(
+        self,
+        replay_inputs: torch.Tensor,
+        temperature: float,
+        teacher: Optional[nn.Module] = None,
+    ) -> Optional[torch.Tensor]:
+        """
+        KD replay using frozen previous-task current model.
+        Distill only old classes, because the teacher snapshot should only be trusted
+        on classes learned before the current task.
+        """
+        device = replay_inputs.device
+
+        teacher = teacher or self._get_teacher_model(device)
+        if teacher is None:
+            return None
+
+        limit = int(getattr(self, "n_past_classes", 0))
+        if limit <= 0:
+            return None
+
+        with torch.no_grad():
+            teacher_logits = teacher(replay_inputs)
+
+        student_logits = self._forward_unbiased(replay_inputs)
+
+        old_classes = torch.arange(0, limit, device=device)
+
+        teacher_sub = teacher_logits[:, old_classes]
+        student_sub = student_logits[:, old_classes]
+
+        soft_targets = F.softmax(teacher_sub / temperature, dim=1)
+        student_log_probs = F.log_softmax(student_sub / temperature, dim=1)
+
+        kd_loss = self._kd_criterion(student_log_probs, soft_targets)
+        kd_loss = kd_loss * (temperature * temperature)
+
+
+        return kd_loss
 
 
     def end_task(self, dataset) -> None:
@@ -1784,11 +2088,9 @@ class ErRDED(Er):
         was_training = self.net.training
 
         if self._store_raw_replay:
-            # Optional ablation only: keep the previous raw-XDER path.
             self._xder_reduce_old_buffer()
             self._xder_add_current_task_to_buffer(dataset, device)
         else:
-            # Main path: store RDED distilled/cropped images in the protected buffer.
             self._add_rded_current_task_to_protected_buffer(dataset, device)
 
         self._xder_update_future_past_logits(device)
@@ -1796,7 +2098,10 @@ class ErRDED(Er):
         if int(getattr(self, "_balance_steps", 0)) > 0:
             self._consolidate_buffer(device)
 
-        self.update_counter = torch.zeros(int(getattr(self.args, "buffer_size", 0) or 0), device=self.buffer.device)
+        self.update_counter = torch.zeros(
+            int(getattr(self.args, "buffer_size", 0) or 0),
+            device=self.buffer.device,
+        )
         self.net.train(was_training)
 
         if self._rded_debug:
@@ -1807,14 +2112,169 @@ class ErRDED(Er):
                     uniq, cnt = torch.unique(labels_cpu, return_counts=True)
                     counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
                     prot = int(getattr(self.buffer, "_protected_filled", getattr(self.buffer, "protected_size", 0)))
-                    print(f"[ErRDED-DEBUG] buffer counts={counts} buffer_len={len(self.buffer)} protected_filled={prot}")
+                    print(
+                        f"[ErRDED-DEBUG] buffer counts={counts} "
+                        f"buffer_len={len(self.buffer)} protected_filled={prot}"
+                    )
             except Exception as e:
                 print(f"[ErRDED-DEBUG] count computation failed: {e}")
+
+        if int(getattr(self.args, "rded_use_slca_ca", 0)):
+            self._compute_slca_stats_current_task(dataset, device)
+            if int(getattr(self, "current_task", 0)) > 0:
+                self._stage2_slca_classifier_alignment(device)
 
         try:
             super().end_task(dataset)
         except Exception:
             pass
+
+    def _reset_optimizer_for_slow_learner(self) -> None:
+        """Use a small LR for the pretrained backbone and normal LR for the head."""
+        backbone_params = []
+        head_params = []
+        head_keywords = ("head", "classifier", "fc")
+
+        for name, p in self.net.named_parameters():
+            if not p.requires_grad:
+                continue
+            if any(k in name.lower() for k in head_keywords):
+                head_params.append(p)
+            else:
+                backbone_params.append(p)
+
+        if len(head_params) == 0:
+            print(
+                "[SLOW-LEARNER WARNING] No classifier/head parameters found. "
+                "All trainable params will use backbone LR.",
+                flush=True,
+            )
+
+        backbone_lr = float(getattr(self.args, "rded_backbone_lr", 1e-4))
+        head_lr = getattr(self.args, "rded_head_lr", None)
+        head_lr = float(getattr(self.args, "lr", 0.001) if head_lr is None else head_lr)
+
+        param_groups = []
+        if backbone_params:
+            param_groups.append({"params": backbone_params, "lr": backbone_lr})
+        if head_params:
+            param_groups.append({"params": head_params, "lr": head_lr})
+
+        opt_name = str(getattr(self.args, "optimizer", "sgd")).lower()
+        weight_decay = float(getattr(self.args, "optim_wd", 0.0))
+        momentum = float(getattr(self.args, "optim_mom", 0.0))
+        nesterov = bool(getattr(self.args, "optim_nesterov", False))
+
+        if opt_name == "sgd":
+            self.opt = torch.optim.SGD(
+                param_groups, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov
+            )
+        elif opt_name == "adam":
+            self.opt = torch.optim.Adam(param_groups, weight_decay=weight_decay)
+        elif opt_name == "adamw":
+            self.opt = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
+        else:
+            raise ValueError(f"Unsupported optimizer for slow learner: {opt_name}")
+
+        print(
+            "[SLOW-LEARNER]",
+            f"optimizer={opt_name}",
+            f"backbone_params={sum(p.numel() for p in backbone_params)}",
+            f"head_params={sum(p.numel() for p in head_params)}",
+            f"backbone_lr={backbone_lr}",
+            f"head_lr={head_lr}",
+            flush=True,
+        )
+
+    def _compute_stored_logit_kd_loss(
+        self,
+        replay_inputs: torch.Tensor,
+        stored_logits: torch.Tensor,
+        stored_task_labels: Optional[torch.Tensor],
+        temperature: float,
+    ) -> Optional[torch.Tensor]:
+        """
+        KD using logits stored when each replay sample entered the buffer.
+
+        Each sample only distills over classes that were seen when that sample
+        was stored. Unseen classes are unknown, not zero-probability.
+        """
+        if stored_logits is None or stored_logits.dim() != 2:
+            return None
+
+        if replay_inputs.size(0) == 0:
+            return None
+
+        student_logits = self._forward_unbiased(replay_inputs)
+
+        cpt = int(getattr(self, "cpt", 0) or 0)
+        if cpt <= 0:
+            return None
+
+        max_classes = min(student_logits.size(1), stored_logits.size(1))
+
+        # If buffer returns task_labels, use them.
+        # Otherwise infer storage task from hard label outside this function is better,
+        # but this fallback keeps the function safe.
+        if stored_task_labels is None:
+            return None
+
+        stored_task_labels = stored_task_labels.long().to(replay_inputs.device)
+
+        losses = []
+        weights = []
+
+        for t in torch.unique(stored_task_labels).tolist():
+            t = int(t)
+            mask = stored_task_labels == t
+
+            if not bool(mask.any()):
+                continue
+
+            limit = min((t + 1) * cpt, max_classes)
+
+            if limit <= 0:
+                continue
+
+            student_sub = student_logits[mask, :limit]
+            teacher_sub = stored_logits[mask, :limit].detach()
+
+            soft_targets = F.softmax(teacher_sub / temperature, dim=1)
+            student_log_probs = F.log_softmax(student_sub / temperature, dim=1)
+
+            kd = self._kd_criterion(student_log_probs, soft_targets)
+
+            losses.append(kd * int(mask.sum().item()))
+            weights.append(int(mask.sum().item()))
+
+        if not losses:
+            return None
+
+        return torch.stack(losses).sum() / float(sum(weights))
+
+    def _paper_replay_soft_loss(
+        self,
+        student_logits: torch.Tensor,
+        stored_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Paper-style replay loss.
+
+        The paper trains the model on stored memory samples using a soft target.
+        Here, stored_logits are the stored replay targets. We convert them to
+        a soft distribution and use KL loss.
+        """
+        temp = max(float(self._paper_loss_temp), 1e-6)
+
+        max_c = min(student_logits.size(1), stored_logits.size(1))
+        student_sub = student_logits[:, :max_c]
+        stored_sub = stored_logits[:, :max_c].detach()
+
+        soft_targets = F.softmax(stored_sub / temp, dim=1)
+        student_log_probs = F.log_softmax(student_sub / temp, dim=1)
+
+        return F.kl_div(student_log_probs, soft_targets, reduction="batchmean") * (temp * temp)
+
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
         kwargs.pop("task_id", None)
@@ -1841,10 +2301,19 @@ class ErRDED(Er):
                 device=device,
             )
             if len(batch) >= 4:
-                buf_idx, buf_inputs, buf_labels, buf_logits = batch[0], batch[1], batch[2].long(), batch[3]
+                buf_idx, buf_inputs, buf_labels, buf_logits = (
+                    batch[0], batch[1], batch[2].long(), batch[3]
+                )
                 buf_outputs = self._forward_unbiased(buf_inputs)
-                loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
 
+                if float(self._der_weight) != 0.0:
+                    loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
+
+                if float(self._paper_loss_weight) != 0.0:
+                    loss = loss + self._paper_loss_weight * self._paper_replay_soft_loss(
+                        buf_outputs,
+                        buf_logits,
+                    )
                 if int(self.n_past_classes) > 0:
                     past_mask = buf_labels < int(self.n_past_classes)
                     if bool(past_mask.any()):
@@ -1880,7 +2349,10 @@ class ErRDED(Er):
                 split_outputs = torch.stack(buf_outputs.split(int(self.cpt), 1), 1)
                 valid_task = (buf_task >= 0) & (buf_task < split_outputs.size(1))
                 if bool(valid_task.any()):
-                    buf_good = split_outputs[torch.arange(buf_outputs.size(0), device=device)[valid_task], buf_task[valid_task]]
+                    buf_good = split_outputs[
+                        torch.arange(buf_outputs.size(0), device=device)[valid_task],
+                        buf_task[valid_task],
+                    ]
                     good_head = torch.cat([good_head, buf_good], dim=0)
                     bad_head = torch.cat([bad_head, buf_outputs[valid_task, int(self.n_seen_classes):]], dim=0)
             if bad_head.numel() > 0 and good_head.numel() > 0:
