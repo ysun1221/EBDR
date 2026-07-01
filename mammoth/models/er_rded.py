@@ -107,6 +107,35 @@ class _CurrentModelRDEDScorer(nn.Module):
 
         return out
 
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 4 and x.size(1) == 3 and self.ds_mean is not None and self.ds_std is not None:
+            x_raw = x * self.im_std.to(device=x.device, dtype=x.dtype) + self.im_mean.to(device=x.device, dtype=x.dtype)
+            x = (x_raw - self.ds_mean.to(device=x.device, dtype=x.dtype)) / self.ds_std.to(device=x.device, dtype=x.dtype)
+
+        model = self.model
+
+        if hasattr(model, "features"):
+            feats = model.features(x)
+        elif hasattr(model, "forward_features"):
+            feats = model.forward_features(x)
+        elif hasattr(model, "model") and hasattr(model.model, "features"):
+            feats = model.model.features(x)
+        elif hasattr(model, "model") and hasattr(model.model, "forward_features"):
+            feats = model.model.forward_features(x)
+        else:
+            feats = model(x)
+
+        if isinstance(feats, (tuple, list)):
+            feats = feats[0]
+        if feats.dim() == 4:
+            feats = F.adaptive_avg_pool2d(feats, 1).flatten(1)
+        elif feats.dim() == 3:
+            feats = feats[:, 0]
+        elif feats.dim() > 2:
+            feats = feats.flatten(1)
+
+        return feats
+
 class ErRDED(Er):
     NAME = "er_rded"
 
@@ -114,6 +143,13 @@ class ErRDED(Er):
     def get_parser(parser):
         parser = Er.get_parser(parser)
         g = parser.add_argument_group("RDED")
+        g.add_argument("--rded_interaction_temp", type=float, default=2.0)
+        g.add_argument("--rded_interaction_steps", type=int, default=5)
+        
+        g.add_argument("--rded_interaction_energy", type=int, default=0)
+        g.add_argument("--rded_interaction_lambda", type=float, default=0.0)
+        g.add_argument("--rded_interaction_pool_mult", type=float, default=2.0)
+
         g.add_argument("--rded_teacher_dataset", type=str, default="cifar100")
         g.add_argument("--rded_paper_loss_weight", type=float, default=0.0)
         g.add_argument("--rded_paper_loss_temp", type=float, default=2.0)
@@ -127,7 +163,6 @@ class ErRDED(Er):
             "--rded_store_raw_selected",
             type=int,
             default=0,
-            help="If 1, use RDED crop scoring to select samples, but store the original raw images.",
         )
         g.add_argument("--rded_gather_limit", type=int, default=None)
         g.add_argument("--rded_root", type=str, required=True)
@@ -248,6 +283,11 @@ class ErRDED(Er):
         self._rded_replay_transform = self._build_rded_replay_transform()
 
         cfg: Dict[str, Any] = dict(
+            interaction_temp=float(getattr(args, "rded_interaction_temp", 2.0)),
+            interaction_steps=int(getattr(args, "rded_interaction_steps", 5)),
+            interaction_energy=bool(int(getattr(args, "rded_interaction_energy", 0))),
+            interaction_lambda=float(getattr(args, "rded_interaction_lambda", 0.0)),
+            interaction_pool_mult=float(getattr(args, "rded_interaction_pool_mult", 2.0)),
             iters=int(args.rded_iters),
             lr=float(args.rded_lr),
             augment=bool(args.rded_augment),
@@ -1059,6 +1099,82 @@ class ErRDED(Er):
             )
 
 
+    def _patch_average_logits_for_composites(
+        self,
+        xs_raw: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """
+        Paper-style soft target approximation for RDED composites.
+
+        Instead of storing f_theta(composite_image), split each factor x factor
+        composite into its patches, resize each patch back to the model input
+        resolution, run the current model on every patch, and average logits.
+
+        This gives:
+            stored_target ~= mean_s f_theta(patch_s)
+
+        It keeps the existing buffer format, which expects logits.
+        """
+        if xs_raw is None or xs_raw.numel() == 0:
+            return torch.empty(0, device=device)
+
+        factor = max(1, int(getattr(self, "_rded_factor", 1)))
+        bs = int(getattr(self.args, "batch_size", 128) or 128)
+
+        logits_chunks = []
+
+        for st in range(0, xs_raw.size(0), bs):
+            xb_raw = xs_raw[st:st + bs].to(device, non_blocking=True)
+
+            if xb_raw.dim() != 4 or factor <= 1:
+                xb = apply_transform(xb_raw, transform=self.transform)
+                out = self._forward_unbiased(xb).detach()
+                logits_chunks.append(out)
+                continue
+
+            b, c, h, w = xb_raw.shape
+            patch_list = []
+
+            for i in range(factor):
+                h0 = (i * h) // factor
+                h1 = ((i + 1) * h) // factor
+
+                for j in range(factor):
+                    w0 = (j * w) // factor
+                    w1 = ((j + 1) * w) // factor
+
+                    patch = xb_raw[:, :, h0:h1, w0:w1]
+
+                    # Resize patch back to the normal model input size.
+                    patch = F.interpolate(
+                        patch,
+                        size=(h, w),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+
+                    patch_list.append(patch)
+
+            # [B, K, C, H, W], where K = factor^2
+            patches = torch.stack(patch_list, dim=1)
+            b, k, c, h, w = patches.shape
+
+            patches = patches.view(b * k, c, h, w)
+            patches = apply_transform(patches, transform=self.transform)
+
+            patch_logits = self._forward_unbiased(patches).detach()
+            patch_logits = patch_logits.view(b, k, -1)
+
+            # Paper-style target: average over patches.
+            avg_logits = patch_logits.mean(dim=1)
+            logits_chunks.append(avg_logits)
+
+        if not logits_chunks:
+            return torch.empty(0, device=device)
+
+        return torch.cat(logits_chunks, dim=0)
+
 
     def _add_rded_current_task_to_protected_buffer(self, dataset, device: torch.device) -> None:
         """
@@ -1124,6 +1240,7 @@ class ErRDED(Er):
 
         rded_teacher = self._make_current_model_rded_scorer(device)
         self._rded.cfg["teacher_model"] = rded_teacher
+
         try:
             synth_ds = self._rded.distill(
                 distill_ds_rded,
@@ -1181,18 +1298,17 @@ class ErRDED(Er):
         xs = xs[:write_n].detach()
         ys = ys[:write_n].detach().long()
 
-        # Store DER targets from the current model on the RDED images.
+        # Store paper-style patch-averaged soft targets.
+        # Before: stored target = f_theta(composite_image)
+        # Now:    stored target = mean_s f_theta(patch_s)
         was_training = self.net.training
         self.net.eval()
-        logits_chunks = []
         with torch.no_grad():
-            bs = int(getattr(self.args, "batch_size", 128) or 128)
-            for st in range(0, write_n, bs):
-                xb_raw = xs[st:st + bs].to(device, non_blocking=True)
-                xb = apply_transform(xb_raw, transform=self.transform)
-                out = self._forward_unbiased(xb).detach()
-                logits_chunks.append(out)
-            logits_add = torch.cat(logits_chunks, dim=0) if logits_chunks else torch.empty(0, device=device)
+            logits_add = self._patch_average_logits_for_composites(
+                xs[:write_n],
+                device=device,
+            )
+
             if self.current_task > 0 and logits_add.numel() > 0:
                 logits_add = self._xder_update_logits(
                     logits_add,

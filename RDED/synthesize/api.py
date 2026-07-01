@@ -53,15 +53,33 @@ def init_images_cuda(args, model, device: torch.device):
     )
 
     for c, (images, labels) in enumerate(tqdm(train_loader)):
-        images = selector(
-            args.ipc * args.factor**2,
-            model,
-            images,
-            labels,
-            args.input_size,
-            m=args.num_crop,
-            device=device,
-        )
+        num_select = args.ipc * args.factor**2
+
+        if bool(getattr(args, "interaction_energy", False)) and float(getattr(args, "interaction_lambda", 0.0)) > 0:
+            images = selector_with_interaction(
+                num_select,
+                model,
+                images,
+                labels,
+                args.input_size,
+                m=args.num_crop,
+                device=device,
+                factor=args.factor,
+                interaction_lambda=float(getattr(args, "interaction_lambda", 0.005)),
+                pool_mult=float(getattr(args, "interaction_pool_mult", 2.0)),
+                temp=float(getattr(args, "interaction_temp", 2.0)),
+                steps=int(getattr(args, "interaction_steps", 5)),
+            )
+        else:
+            images = selector(
+                num_select,
+                model,
+                images,
+                labels,
+                args.input_size,
+                m=args.num_crop,
+                device=device,
+            )
         images = mix_images(images, args.input_size, args.factor, args.ipc)
         save_images(args, denormalize(images), c)
 
@@ -98,6 +116,260 @@ class SliceLogitsWrapper(nn.Module):
             if int(idx.max().item()) < out.size(1):
                 out = out.index_select(1, idx)
         return out
+
+
+def _flatten_feature_tensor(feats: torch.Tensor) -> torch.Tensor:
+    if isinstance(feats, (tuple, list)):
+        feats = feats[0]
+
+    if feats.dim() == 4:
+        feats = F.adaptive_avg_pool2d(feats, 1).flatten(1)
+    elif feats.dim() == 3:
+        # ViT-like output: use CLS token if present.
+        feats = feats[:, 0]
+    elif feats.dim() > 2:
+        feats = feats.flatten(1)
+
+    return feats
+
+
+@torch.no_grad()
+def _interaction_features(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """
+    Feature extractor for interaction energy.
+    Falls back to logits if the model does not expose features.
+    """
+    base = model.module if hasattr(model, "module") else model
+
+    if hasattr(model, "features"):
+        feats = model.features(x)
+    elif hasattr(base, "features"):
+        feats = base.features(x)
+    elif hasattr(model, "forward_features"):
+        feats = model.forward_features(x)
+    elif hasattr(base, "forward_features"):
+        feats = base.forward_features(x)
+    elif hasattr(base, "model") and hasattr(base.model, "features"):
+        feats = base.model.features(x)
+    elif hasattr(base, "model") and hasattr(base.model, "forward_features"):
+        feats = base.model.forward_features(x)
+    else:
+        feats = model(x)
+
+    feats = _flatten_feature_tensor(feats)
+    return F.normalize(feats.float(), dim=1)
+
+
+@torch.no_grad()
+def selector_with_interaction(
+    num_select: int,
+    model: nn.Module,
+    images: torch.Tensor,
+    labels: torch.Tensor,
+    input_size: int,
+    m: int,
+    device: torch.device,
+    factor: int,
+    interaction_lambda: float = 0.05,
+    pool_mult: float = 2.0,
+    temp: float = 2.0,
+    steps: int = 5,
+):
+    """
+    Paper-style mean-field EBDR selector.
+
+    This follows Algorithm 1 more closely:
+      1. Treat all generated crops as patch pool Gamma.
+      2. Compute unary CE energy E(gamma; y).
+      3. Compute normalized feature u(gamma).
+      4. Build a top-L candidate pool, L = pool_mult * W.
+      5. For each composite, run mean-field slot updates.
+      6. Decode selected patches without replacement.
+    """
+    num_select = int(num_select)
+    factor = max(1, int(factor))
+    slots_per_composite = factor ** 2
+    num_composites = max(1, num_select // slots_per_composite)
+
+    lam = float(interaction_lambda)
+    tau = max(float(temp), 1e-6)
+    steps = max(1, int(steps))
+
+    # Fallback: if no pairwise term, use original unary selector.
+    if lam <= 0:
+        return selector(
+            num_select,
+            model,
+            images,
+            labels,
+            input_size,
+            m=m,
+            device=device,
+        )
+
+    # MultiRandomCrop usually returns [B, K, C, H, W].
+    # Some versions may already return [B*K, C, H, W].
+    if images.dim() == 5:
+        b, k, c, h, w = images.shape
+        patch_pool = images.reshape(b * k, c, h, w)
+    elif images.dim() == 4:
+        patch_pool = images
+    else:
+        raise ValueError(f"Unexpected crop tensor shape: {tuple(images.shape)}")
+
+    patch_pool = patch_pool.to(device, non_blocking=True)
+
+    if patch_pool.size(0) == 0:
+        return patch_pool.detach().cpu()
+
+    # In init_images_cuda, each batch corresponds to one class.
+    target_label = int(labels.view(-1)[0].item())
+
+    # Safety: if teacher logits are sliced to local class list, labels should be local.
+    # If not, fall back to 0 to avoid crash, matching the previous code behavior.
+    logits_chunks = []
+    feat_chunks = []
+    bs = 256
+
+    model.eval()
+
+    for st in range(0, patch_pool.size(0), bs):
+        xb = patch_pool[st:st + bs]
+
+        out = model(xb)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+
+        if target_label < 0 or target_label >= out.size(1):
+            safe_label = 0
+        else:
+            safe_label = target_label
+
+        logits_chunks.append(out.detach())
+
+        feats = _interaction_features(model, xb)
+        feat_chunks.append(feats.detach())
+
+    logits_all = torch.cat(logits_chunks, dim=0)
+    feats_all = torch.cat(feat_chunks, dim=0)
+
+    safe_label = target_label
+    if safe_label < 0 or safe_label >= logits_all.size(1):
+        safe_label = 0
+
+    targets = torch.full(
+        (logits_all.size(0),),
+        safe_label,
+        dtype=torch.long,
+        device=device,
+    )
+
+    unary_all = F.cross_entropy(logits_all, targets, reduction="none")
+    unary_all = unary_all - unary_all.min()
+
+    # Paper uses top-L = 2W. Here W = num_select.
+    top_l = max(num_select, int(round(float(pool_mult) * num_select)))
+    top_l = min(top_l, patch_pool.size(0))
+
+    top_idx = torch.argsort(unary_all, descending=False)[:top_l]
+
+    cand_imgs = patch_pool.index_select(0, top_idx)
+    cand_unary = unary_all.index_select(0, top_idx)
+    cand_feats = feats_all.index_select(0, top_idx)
+    cand_feats = F.normalize(cand_feats.float(), dim=1)
+
+    selected_global = []
+    available = torch.ones(top_l, dtype=torch.bool, device=device)
+
+    for _ in range(num_composites):
+        cand_ids = torch.nonzero(available, as_tuple=False).view(-1)
+
+        if cand_ids.numel() < slots_per_composite:
+            # If not enough unused candidates remain, allow reuse from full top-L pool.
+            cand_ids = torch.arange(top_l, device=device)
+
+        L = cand_ids.numel()
+        S = min(slots_per_composite, num_select - len(selected_global), L)
+
+        if S <= 0:
+            break
+
+        unary = cand_unary.index_select(0, cand_ids)
+        feats = cand_feats.index_select(0, cand_ids)
+
+        # q_s(gamma) initialized from unary energy.
+        q = torch.softmax(-unary.unsqueeze(0).repeat(S, 1) / tau, dim=1)
+
+        for _step in range(steps):
+            # ubar_s = sum_gamma q_s(gamma) u(gamma)
+            ubar = q @ feats
+
+            q_new = []
+            for s in range(S):
+                interaction = torch.zeros(L, device=device)
+
+                for sp in range(S):
+                    if sp == s:
+                        continue
+
+                    # I = lambda * (1 - u(gamma)^T ubar_sp)
+                    sim = feats @ ubar[sp]
+                    interaction = interaction + lam * (1.0 - sim)
+
+                energy = unary + interaction
+                q_s = torch.softmax(-energy / tau, dim=0)
+                q_new.append(q_s)
+
+            q = torch.stack(q_new, dim=0)
+
+        # Decode without replacement inside this composite.
+        used_local = torch.zeros(L, dtype=torch.bool, device=device)
+        chosen_local = []
+
+        slot_conf = q.max(dim=1).values
+        slot_order = torch.argsort(slot_conf, descending=True)
+
+        for s in slot_order.tolist():
+            probs = q[s].clone()
+            probs[used_local] = -float("inf")
+
+            best = int(torch.argmax(probs).item())
+            used_local[best] = True
+            chosen_local.append(best)
+
+            if len(chosen_local) >= S:
+                break
+
+        chosen_ids = cand_ids[torch.tensor(chosen_local, dtype=torch.long, device=device)]
+
+        for idx in chosen_ids.tolist():
+            selected_global.append(idx)
+            available[idx] = False
+
+        if len(selected_global) >= num_select:
+            break
+
+    if len(selected_global) == 0:
+        return cand_imgs[:num_select].detach().cpu()
+
+    selected_global = selected_global[:num_select]
+    selected_tensor = torch.tensor(selected_global, dtype=torch.long, device=device)
+
+    selected_imgs = cand_imgs.index_select(0, selected_tensor)
+
+    print(
+        "[RDED-API] full mean-field EBDR:",
+        f"lambda={lam}",
+        f"tau={tau}",
+        f"steps={steps}",
+        f"top_l={top_l}",
+        f"num_select={num_select}",
+        f"slots_per_composite={slots_per_composite}",
+        flush=True,
+    )
+
+    return selected_imgs.detach().cpu()
+
 
 def select_raw_images_by_rded_score(
     x: torch.Tensor,
@@ -425,6 +697,12 @@ def distill_dataset(
             syn_data_path=str(syn_dir),
             train_dir=str(train_dir),
             workers=0,
+
+            interaction_energy=bool(kwargs.get("interaction_energy", False)),
+            interaction_lambda=float(kwargs.get("interaction_lambda", 0.0)),
+            interaction_pool_mult=float(kwargs.get("interaction_pool_mult", 2.0)),
+            interaction_temp=float(kwargs.get("interaction_temp", 2.0)),
+            interaction_steps=int(kwargs.get("interaction_steps", 5)),
         )
         teacher_use_cpu = CpuLogitsWrapper(teacher_use)
         with torch.no_grad():

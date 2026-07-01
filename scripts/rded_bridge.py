@@ -87,6 +87,11 @@ def main():
 
     extra_kwargs = {}
     for key in (
+        "interaction_temp",
+        "interaction_steps",
+        "interaction_energy",
+        "interaction_lambda",
+        "interaction_pool_mult",
         "iters",
         "lr",
         "augment",
