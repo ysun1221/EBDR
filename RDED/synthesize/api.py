@@ -236,7 +236,18 @@ def selector_with_interaction(
     for st in range(0, patch_pool.size(0), bs):
         xb = patch_pool[st:st + bs]
 
-        out = model(xb)
+        xb_model = xb
+        if xb_model.dim() == 4 and (
+            xb_model.shape[-2] != int(input_size) or xb_model.shape[-1] != int(input_size)
+        ):
+            xb_model = F.interpolate(
+                xb_model,
+                size=(int(input_size), int(input_size)),
+                mode="bilinear",
+                align_corners=False,
+            )
+
+        out = model(xb_model)
         if isinstance(out, (tuple, list)):
             out = out[0]
 
@@ -247,7 +258,7 @@ def selector_with_interaction(
 
         logits_chunks.append(out.detach())
 
-        feats = _interaction_features(model, xb)
+        feats = _interaction_features(model, xb_model)
         feat_chunks.append(feats.detach())
 
     logits_all = torch.cat(logits_chunks, dim=0)

@@ -1,7 +1,7 @@
 # RDED_CL/cl_utils/rded-adapter.py
 from __future__ import annotations
 from typing import Any, Callable, Dict, Optional, Tuple
-import os, sys, tempfile, subprocess, json, importlib
+import os, sys, importlib
 import torch
 from torch.utils.data import DataLoader, TensorDataset, IterableDataset
 from pathlib import Path
@@ -20,7 +20,6 @@ class RDEDDistiller:
         self.rded_root = Path(
             rded_root or os.environ.get("RDED_ROOT", "")
         ).resolve() if (rded_root or os.environ.get("RDED_ROOT")) else None
-        self.main_py_rel = main_py_rel
         if self.rded_root is not None:
             for extra in (self.rded_root, self.rded_root / "RDED"):
                 if extra.exists():
@@ -73,11 +72,11 @@ class RDEDDistiller:
                     counts = "soft" if torch.is_tensor(y_s) and y_s.dim() == 2 else "unknown"
                 print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
-            print(f"[RDED-ADAPTER] per_class={per_class}, "
-                    f"x.shape={getattr(x, 'shape', None)}, "
-                    f"y_unique={torch.unique(y)}")
-
-            x_s, y_s = self._run_via_subprocess(x, y, per_class, device)
+            raise RuntimeError(
+                "RDED Python backend could not be imported. "
+                "Subprocess fallback has been removed. "
+                "Check rded_root / PYTHONPATH and make sure RDED.synthesize.api.distill_dataset is importable."
+            )
 
         if bool(self.cfg.get("debug", False)):
             if torch.is_tensor(y_s) and y_s.dim() == 1 and y_s.dtype in (torch.int64, torch.int32, torch.int16):
@@ -188,115 +187,6 @@ class RDEDDistiller:
             x_s = x[:min(per_class * max(1, len(classes)), x.shape[0])]
             y_s = y[:x_s.shape[0]]
         return x_s, y_s
-    
-
-    def _run_via_subprocess(self, x:torch.Tensor, y:torch.Tensor, per_class: int,
-                            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.rded_root is None:
-            raise RuntimeError("no rded backend and no root provided, subprocess")
-        main_py = (self.rded_root / self.main_py_rel).resolve()
-        if not main_py.exists():
-            raise FileNotFoundError(f"main.py not found at {main_py}, subprocess")
-        with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            in_x = td / "in_x.pt"
-            in_y = td / "in_y.pt"
-            out_x = td / "out_x.pt"
-            out_y = td / "out_y.pt"
-
-            torch.save(x.detach().cpu(), in_x.as_posix())
-            torch.save(y.detach().cpu(), in_y.as_posix())
-
-            cfg_min = {
-                "iters": int(self.cfg.get("iters", 500)),
-                "lr": float(self.cfg.get("lr", 0.1)),
-                "augment": bool(self.cfg.get("augment", True)),
-                "seed": int(self.cfg.get("seed", 1)),
-                "device": str(device),
-            }
-            if "dataset_name" in self.cfg:
-                cfg_min["dataset_name"] = self.cfg.get("dataset_name")
-            
-            for opt_key in (
-                "teacher_ckpt",
-                "factor",
-                "num_crop",
-                "mipc",
-                "full",
-                "debug",
-                "select_strategy",
-                "purity_filter",
-                "use_soft_labels",
-                "kd_temp",
-                "selector_bs",
-                "arch_name",
-            ):
-                if opt_key in self.cfg:
-                    cfg_min[opt_key] = self.cfg[opt_key]
-
-
-            cfg_json = (td / "cfg.json")
-            cfg_json.write_text(json.dumps(cfg_min))
-            print(f"[RDED-ADAPTER] subprocess cfg_json={cfg_json} cfg_keys={sorted(cfg_min.keys())}")
-
-            cmd = [
-                sys.executable,
-                str(main_py),
-                "--inputs", str(in_x),
-                "--labels", str(in_y),
-                "--per-class", str(int(per_class)),
-                "--cfg-json", str(cfg_json),
-                "--out-x", str(out_x),
-                "--out-y", str(out_y),
-                "--rded-root", str(self.rded_root),
-            ]
-            print(f"[RDED-ADAPTER] subprocess cmd={' '.join(cmd)}")
-
-            env = os.environ.copy()
-            env["RDED_ROOT"] = str(self.rded_root)
-            py_paths = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-            py_paths.insert(0, str(self.rded_root))
-            if (self.rded_root / "RDED").exists():
-                py_paths.insert(0, str(self.rded_root / "RDED"))
-            env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(py_paths))
-
-            proc = subprocess.run(
-                cmd,
-                cwd=str(self.rded_root),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-                env=env, 
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"RDED subprocess failed ({proc.returncode}).\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-
-            x_s = torch.load(out_x.as_posix(), map_location=device)
-            y_s = torch.load(out_y.as_posix(), map_location=device)
-            if not isinstance(x_s, torch.Tensor) or not isinstance(y_s, torch.Tensor):
-                raise TypeError("main.py did not produce tensors.")
-            if x_s.dim() != 4 or y_s.dim() != 1 or x_s.shape[0] != y_s.shape[0]:
-                raise ValueError("main.py must save [M,C,H,W] and [M].")
-            return x_s, y_s
-
-    
-    def _run_rded(self, x: torch.Tensor, y: torch.Tensor, per_class: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.backend is None:
-            raise RuntimeError("rded backend not found, _run_rded")
-        
-        out = self.backend(x, y, per_class, self.cfg, device)
-        if isinstance(out, tuple) and len(out) == 3:
-            x_s, y_s, y_hard = out
-        else:
-            x_s, y_s = out
-            y_hard = None
-
-        if not isinstance(x_s, torch.Tensor) or not isinstance(y_s, torch.Tensor):
-            raise TypeError("RDED backend not return (Tensor, Tensor), _run_rded")
-        if x_s.dim() != 4 or y_s.dim() != 1 or x_s.shape[0] != y_s.shape[0]:
-            raise ValueError("backend not returning shape[m,c,h,w] and [m], _run_rded")
-        return x_s, y_s, y_hard
 
     
     def _resolve_backend(self) -> Optional[Callable]:
@@ -345,7 +235,7 @@ class RDEDDistiller:
                     print(f"[RDEDDistiller] {path}.{name} is not callable")
 
         if self.cfg.get("debug", False):
-            print("[RDEDDistiller] No Python backend found, fall back to subprocess bridge.")
+            print("[RDEDDistiller] No Python backend found.")
         return None
 
 
@@ -355,6 +245,11 @@ class RDEDDistiller:
             print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
             for k in (
+                "interaction_energy",
+                "interaction_lambda",
+                "interaction_pool_mult",
+                "interaction_temp",
+                "interaction_steps",
                 "teacher_ckpt",
                 "arch_name",
                 "model_name",

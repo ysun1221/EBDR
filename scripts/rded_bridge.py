@@ -87,6 +87,7 @@ def main():
 
     extra_kwargs = {}
     for key in (
+        "raw_slots",
         "interaction_temp",
         "interaction_steps",
         "interaction_energy",
@@ -123,13 +124,19 @@ def main():
     old_argv = sys.argv
     sys.argv = [old_argv[0]]
     try:
-        x_s, y_s = distill_dataset(
-            x,
-            y,
-            per_class=int(args.per_class),
-            device=str(device),
-            **extra_kwargs,
-        )
+            result = distill_dataset(
+                x,
+                y,
+                per_class=int(args.per_class),
+                device=str(device),
+                **extra_kwargs,
+            )
+
+            soft_s = None
+            if isinstance(result, (tuple, list)) and len(result) == 3:
+                x_s, y_s, soft_s = result
+            else:
+                x_s, y_s = result
     finally:
         sys.argv = old_argv
 
@@ -153,6 +160,12 @@ def main():
 
     torch.save(x_s, args.out_x)
     torch.save(y_s, args.out_y)
+
+    soft_path = Path(str(args.out_x) + ".soft.pt")
+    if soft_s is not None:
+        torch.save(soft_s, soft_path)
+    elif soft_path.exists():
+        soft_path.unlink()
 
 
 if __name__ == "__main__":
