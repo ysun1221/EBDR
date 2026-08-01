@@ -70,3 +70,26 @@ python mammoth/main.py \
 
 The `.out` files in this directory are the original Slurm standard-output
 logs for the three comparison runs and the finalized post-review run.
+
+## CIFAR-10 log-mean-exp boundary-mix experiment
+
+The supplied `er_rded_cifar10_logmeanexp_boundary_mix.py` variant was adapted
+to use the internal replay-synthesis module and run with the requested command.
+
+- Branch: `experiment/cifar10-boundary-mix`
+- Slurm job: `7181330`
+- State: `COMPLETED`
+- Exit code: `0:0`
+- Runtime: 31 minutes 9 seconds
+- Adapted model SHA-256: `03dc714e9b36fcff0d5b2b916fd240238bb4f4c7d03ed1e6a8ee2fcd13b69ee2`
+- Final Class-IL: **76.11%**
+- Final Task-IL: **95.28%**
+
+Class-IL after each task:
+
+`98.50, 87.95, 79.07, 77.56, 76.11`
+
+The final result is 2.11 percentage points above the approximately 74% target.
+The exact submitted command is recorded in
+`scripts/run_cifar10_boundary_mix.sbatch`; the raw stdout log is
+`benchmark_results/cifar10-boundary-7181330.out`.

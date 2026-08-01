@@ -177,6 +177,23 @@ class ErRDED(Er):
         g.add_argument("--rded_past_constraint", type=int, default=0)
         g.add_argument("--rded_constr_eta", type=float, default=0.1)
         g.add_argument("--rded_constr_margin", type=float, default=0.3)
+
+        # CIFAR-10 raw-selected route only: optional LODE-DER++ training.
+        # These names are RDED-prefixed to avoid colliding with arguments of
+        # standalone DER++/LODE model implementations in Mammoth.
+        g.add_argument(
+            "--rded_c10_use_lode_derpp",
+            type=int,
+            default=0,
+            help=(
+                "Enable LODE-DER++ losses only for seq-CIFAR10 with "
+                "rded_store_raw_selected=1 and rded_store_raw_replay=0."
+            ),
+        )
+        g.add_argument("--rded_c10_lode_alpha", type=float, default=0.2)
+        g.add_argument("--rded_c10_lode_beta", type=float, default=0.5)
+        g.add_argument("--rded_c10_lode_rho", type=float, default=0.05)
+        g.add_argument("--rded_c10_lode_c", type=float, default=1.0)
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
@@ -240,9 +257,72 @@ class ErRDED(Er):
         self._past_constraint = bool(int(getattr(args, "rded_past_constraint", 0)))
         self._constr_eta = float(getattr(args, "rded_constr_eta", 0.1))
         self._constr_margin = float(getattr(args, "rded_constr_margin", 0.3))
+
+        # Explicit opt-in. Even when enabled, the helper below also checks the
+        # dataset and storage route, so CIFAR-100, TinyImageNet, ImageNet-R,
+        # composites, and every other settled path remain unchanged.
+        self._c10_use_lode_derpp = bool(
+            int(getattr(args, "rded_c10_use_lode_derpp", 0))
+        )
+        self._c10_lode_alpha = float(
+            getattr(args, "rded_c10_lode_alpha", 0.2)
+        )
+        self._c10_lode_beta = float(
+            getattr(args, "rded_c10_lode_beta", 0.5)
+        )
+        self._c10_lode_rho = float(
+            getattr(args, "rded_c10_lode_rho", 0.05)
+        )
+        self._c10_lode_c = float(
+            getattr(args, "rded_c10_lode_c", 1.0)
+        )
+        # CIFAR-10 LODE persistent reservoir metadata. These fields are used
+        # only by _use_cifar10_lode_derpp(); all other dataset/routes ignore them.
+        # _c10_lode_online_seen is the sequence-wide number of stream examples
+        # processed by the reservoir sampler. It is intentionally NOT reset at
+        # later task boundaries.
+        self._c10_lode_online_seen = 0
+        self._c10_lode_reservoir_filled = 0
+        self._c10_lode_partition_ready = False
+        self._c10_lode_online_full_announced = False
+
+        # CIFAR-10 LODE only: per-class stream counts and occupied suffix slots.
+        # These make the persistent reservoir class-balanced while preserving
+        # standard reservoir replacement independently inside each class.
+        self._c10_lode_class_seen: Dict[int, int] = {}
+        self._c10_lode_reservoir_slots: Dict[int, List[int]] = {}
+
         self.update_counter = torch.zeros(int(getattr(self.args, "buffer_size", 0) or 0), device=self.buffer.device)
         self._teacher_dataset = str(getattr(args, "rded_teacher_dataset", "cifar100"))
         self._teacher_arch = getattr(args, "rded_teacher_arch", None)
+
+        # Diagnostics only. These values never enter the training objective.
+        self._c10_dbg_epoch_key = None
+        self._c10_dbg_epoch_stats: Dict[str, List[float]] = {}
+
+        if self._c10_debug_enabled():
+            print(
+                "[CIFAR10-DIAG-CONFIG]",
+                f"minibatch={int(getattr(args, 'minibatch_size', 128))}",
+                f"replay_past_ce={self._replay_ce_weight}",
+                f"current_seen_ce={self._current_seen_ce_weight}",
+                f"replay_seen_ce={self._replay_seen_ce_weight}",
+                f"paper_kl={self._paper_loss_weight}",
+                f"der={self._der_weight}",
+                f"balance_steps={self._balance_steps}",
+                f"balance_lr_scale={self._balance_lr_scale}",
+                f"future_constraint={int(self._future_constraint)}",
+                f"past_constraint={int(self._past_constraint)}",
+                f"lode_derpp={int(self._use_cifar10_lode_derpp())}",
+                f"lode_alpha={self._c10_lode_alpha}",
+                f"lode_beta={self._c10_lode_beta}",
+                f"lode_rho={self._c10_lode_rho}",
+                f"lode_C={self._c10_lode_c}",
+                f"lode_balanced_reservoir={int(self._use_cifar10_lode_derpp())}",
+                f"lode_ebdr_kl_active={int(self._use_cifar10_lode_derpp() and self._paper_loss_weight != 0.0)}",
+                f"lode_boundary_mix={int(self._use_cifar10_lode_derpp())}",
+                flush=True,
+            )
         
         if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
             n_classes = int(getattr(self.dataset, "N_CLASSES", 200) or 200)
@@ -517,6 +597,443 @@ class ErRDED(Er):
 
         return tv_transforms.Compose(augment)
 
+    def _c10_lode_partition_layout(self):
+        """Return (EBDR budget, reservoir start, reservoir capacity).
+
+        Active only on seq-CIFAR10 raw-selected LODE-DER++. For buffer_size=500:
+            indices [0, 250)   -> protected EBDR
+            indices [250, 500) -> persistent class-balanced reservoir
+        """
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        ebdr_budget = max(1, capacity // 2)
+        reservoir_start = ebdr_budget
+        reservoir_capacity = max(0, capacity - ebdr_budget)
+        return ebdr_budget, reservoir_start, reservoir_capacity
+
+    def _c10_lode_reservoir_target_counts(self) -> Dict[int, int]:
+        """Balanced suffix quota for every class visible in the current task."""
+        _, _, reservoir_capacity = self._c10_lode_partition_layout()
+        seen_end = (int(getattr(self, "current_task", 0)) + 1) * max(1, int(self.cpt))
+        n_classes = int(getattr(self.dataset, "N_CLASSES", seen_end) or seen_end)
+        seen_end = min(seen_end, n_classes)
+        return self._adaptive_target_counts(list(range(seen_end)), reservoir_capacity)
+
+    def _rebuild_c10_lode_reservoir_slot_map(self) -> None:
+        """Recreate class -> absolute suffix-index metadata."""
+        self._c10_lode_reservoir_slots = {}
+        if not bool(getattr(self, "_c10_lode_partition_ready", False)):
+            return
+        if not hasattr(self.buffer, "labels"):
+            return
+
+        _, reservoir_start, reservoir_capacity = self._c10_lode_partition_layout()
+        filled = min(
+            int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+            reservoir_capacity,
+        )
+        if filled <= 0:
+            return
+
+        labels = self.buffer.labels[
+            reservoir_start:reservoir_start + filled
+        ].detach().long().cpu().tolist()
+        for offset, label in enumerate(labels):
+            self._c10_lode_reservoir_slots.setdefault(int(label), []).append(
+                reservoir_start + int(offset)
+            )
+
+    def _rebalance_c10_lode_reservoir_for_seen_classes(self) -> None:
+        """Shrink old class reservoirs to the new balanced quotas at task start."""
+        if not self._use_cifar10_lode_derpp():
+            return
+        if not bool(getattr(self, "_c10_lode_partition_ready", False)):
+            return
+        if not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "labels"):
+            return
+
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        ebdr_budget, reservoir_start, reservoir_capacity = self._c10_lode_partition_layout()
+        old_filled = min(
+            int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+            reservoir_capacity,
+        )
+        targets = self._c10_lode_reservoir_target_counts()
+
+        selected_abs = []
+        if old_filled > 0:
+            suffix_labels = self.buffer.labels[
+                reservoir_start:reservoir_start + old_filled
+            ].detach().long()
+            for cls in sorted(targets):
+                quota = int(targets[cls])
+                if quota <= 0:
+                    continue
+                rel = torch.nonzero(
+                    suffix_labels == int(cls),
+                    as_tuple=False,
+                ).view(-1)
+                if rel.numel() == 0:
+                    continue
+                take = min(quota, int(rel.numel()))
+                chosen = rel[
+                    torch.randperm(rel.numel(), device=rel.device)[:take]
+                ] + reservoir_start
+                selected_abs.append(chosen)
+
+        if selected_abs:
+            selected_abs = torch.cat(selected_abs, dim=0).long()
+            selected_abs = selected_abs[
+                torch.randperm(selected_abs.numel(), device=selected_abs.device)
+            ][:reservoir_capacity]
+            new_filled = int(selected_abs.numel())
+
+            for attr_name in ("examples", "labels", "logits", "task_labels", "true_labels"):
+                if not hasattr(self.buffer, attr_name):
+                    continue
+                tensor = getattr(self.buffer, attr_name)
+                chosen = tensor.index_select(
+                    0,
+                    selected_abs.to(tensor.device),
+                ).detach().clone()
+                tensor[
+                    reservoir_start:reservoir_start + new_filled
+                ] = chosen.to(tensor.device)
+        else:
+            new_filled = 0
+
+        self._c10_lode_reservoir_filled = new_filled
+        self.buffer.set_protected_size(ebdr_budget)
+        self.buffer.num_seen_examples = min(
+            capacity,
+            int(getattr(self.buffer, "_protected_filled", 0)) + new_filled,
+        )
+        self._rebuild_c10_lode_reservoir_slot_map()
+
+        if self._rded_debug:
+            counts = {
+                int(cls): len(slots)
+                for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
+            }
+            print(
+                "[CIFAR10-LODE-RESERVOIR-REBALANCE]",
+                f"task={int(getattr(self, 'current_task', 0))}",
+                f"filled={new_filled}/{reservoir_capacity}",
+                f"targets={targets}",
+                f"counts={counts}",
+                flush=True,
+            )
+
+    def _stage_c10_lode_task1_reservoir_suffix(self) -> None:
+        """Create an exactly class-balanced persistent suffix after Task 1."""
+        if not self._use_cifar10_lode_derpp():
+            return
+        if int(getattr(self, "current_task", 0)) != 0:
+            return
+        if bool(getattr(self, "_c10_lode_partition_ready", False)):
+            return
+        if not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "labels"):
+            return
+
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        ebdr_budget, reservoir_start, reservoir_capacity = self._c10_lode_partition_layout()
+        source_filled = min(
+            int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+            capacity,
+        )
+        if source_filled <= 0 or reservoir_capacity <= 0:
+            self._c10_lode_reservoir_filled = 0
+            return
+
+        source_labels = self.buffer.labels[:source_filled].detach().long()
+        seen_end = (int(getattr(self, "current_task", 0)) + 1) * max(1, int(self.cpt))
+        targets = self._adaptive_target_counts(
+            list(range(seen_end)),
+            reservoir_capacity,
+        )
+
+        selected_parts = []
+        selected_mask = torch.zeros(
+            source_filled,
+            dtype=torch.bool,
+            device=source_labels.device,
+        )
+        for cls in sorted(targets):
+            quota = int(targets[cls])
+            rel = torch.nonzero(source_labels == int(cls), as_tuple=False).view(-1)
+            if quota <= 0 or rel.numel() == 0:
+                continue
+            take = min(quota, int(rel.numel()))
+            chosen = rel[
+                torch.randperm(rel.numel(), device=rel.device)[:take]
+            ]
+            selected_parts.append(chosen)
+            selected_mask[chosen] = True
+
+        selected = (
+            torch.cat(selected_parts, dim=0)
+            if selected_parts
+            else torch.empty(0, dtype=torch.long, device=source_labels.device)
+        )
+
+        missing = reservoir_capacity - int(selected.numel())
+        if missing > 0:
+            remaining = torch.nonzero(~selected_mask, as_tuple=False).view(-1)
+            if remaining.numel() > 0:
+                extra = remaining[
+                    torch.randperm(remaining.numel(), device=remaining.device)[
+                        :min(missing, int(remaining.numel()))
+                    ]
+                ]
+                selected = torch.cat((selected, extra), dim=0)
+
+        keep_n = min(int(selected.numel()), reservoir_capacity)
+        selected = selected[:keep_n]
+        selected = selected[
+            torch.randperm(selected.numel(), device=selected.device)
+        ]
+        dst = slice(reservoir_start, reservoir_start + keep_n)
+
+        for attr_name in ("examples", "labels", "logits", "task_labels", "true_labels"):
+            if not hasattr(self.buffer, attr_name):
+                continue
+            tensor = getattr(self.buffer, attr_name)
+            chosen = tensor.index_select(
+                0,
+                selected.to(tensor.device),
+            ).detach().clone()
+            tensor[dst] = chosen.to(tensor.device)
+
+        self._c10_lode_reservoir_filled = keep_n
+        self.buffer.set_protected_size(ebdr_budget)
+        self.buffer._protected_filled = 0
+        self._c10_lode_partition_ready = True
+        self.buffer.num_seen_examples = reservoir_start + keep_n
+        self._rebuild_c10_lode_reservoir_slot_map()
+
+        if self._rded_debug:
+            counts = {
+                int(cls): len(slots)
+                for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
+            }
+            print(
+                "[CIFAR10-LODE-STAGE-PERSISTENT]",
+                f"task=0 ebdr_budget={ebdr_budget}",
+                f"reservoir={keep_n}/{reservoir_capacity}",
+                f"targets={targets}",
+                f"counts={counts}",
+                flush=True,
+            )
+
+    def _finalize_c10_lode_persistent_partition(self) -> None:
+        """Finalize metadata after rebuilding only the protected EBDR prefix."""
+        if not self._use_cifar10_lode_derpp():
+            return
+
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        ebdr_budget, _, reservoir_capacity = self._c10_lode_partition_layout()
+        protected_filled = min(
+            int(getattr(self.buffer, "_protected_filled", 0)),
+            ebdr_budget,
+        )
+        reservoir_filled = min(
+            int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+            reservoir_capacity,
+        )
+
+        self.buffer.set_protected_size(ebdr_budget)
+        self.buffer._protected_filled = protected_filled
+        self._c10_lode_reservoir_filled = reservoir_filled
+        self._c10_lode_partition_ready = True
+        self.buffer.num_seen_examples = min(
+            capacity,
+            protected_filled + reservoir_filled,
+        )
+        self._rebuild_c10_lode_reservoir_slot_map()
+
+        if self._rded_debug:
+            reservoir_counts = {
+                int(cls): len(slots)
+                for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
+            }
+            print(
+                "[CIFAR10-LODE-PERSISTENT-SPLIT]",
+                f"task={int(getattr(self, 'current_task', 0))}",
+                f"ebdr={protected_filled}/{ebdr_budget}",
+                f"reservoir={reservoir_filled}/{reservoir_capacity}",
+                f"reservoir_counts={reservoir_counts}",
+                f"buffer_len={len(self.buffer)}",
+                flush=True,
+            )
+
+    def _prepare_c10_lode_online_buffer(self) -> None:
+        """Prepare the CIFAR-10-only EBDR + balanced persistent reservoir."""
+        if not self._use_cifar10_lode_derpp():
+            return
+
+        task_id = int(getattr(self, "current_task", 0))
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        ebdr_budget, _, reservoir_capacity = self._c10_lode_partition_layout()
+        self._c10_lode_online_full_announced = False
+
+        if task_id == 0 and not bool(getattr(self, "_c10_lode_partition_ready", False)):
+            self.buffer.empty()
+            self.buffer.set_protected_size(0)
+            self.buffer._protected_filled = 0
+            self._c10_lode_online_seen = 0
+            self._c10_lode_reservoir_filled = 0
+            self._c10_lode_class_seen = {}
+            self._c10_lode_reservoir_slots = {}
+            protected_filled = 0
+            writable_capacity = capacity
+        else:
+            self.buffer.set_protected_size(ebdr_budget)
+            protected_filled = min(
+                int(getattr(self.buffer, "_protected_filled", 0)),
+                ebdr_budget,
+            )
+            self.buffer._protected_filled = protected_filled
+            self._c10_lode_reservoir_filled = min(
+                int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+                reservoir_capacity,
+            )
+            self._c10_lode_partition_ready = True
+
+            # Reduce old classes to the current balanced quota. New classes
+            # fill the released slots online during this task.
+            self._rebalance_c10_lode_reservoir_for_seen_classes()
+            protected_filled = min(
+                int(getattr(self.buffer, "_protected_filled", 0)),
+                ebdr_budget,
+            )
+            writable_capacity = reservoir_capacity
+
+        if self._rded_debug:
+            print(
+                "[CIFAR10-LODE-BUFFER-PREP]",
+                f"task={task_id}",
+                f"protected={protected_filled}",
+                f"online_capacity={writable_capacity}",
+                f"reservoir_filled={int(self._c10_lode_reservoir_filled)}",
+                f"balanced={int(bool(getattr(self, '_c10_lode_partition_ready', False)))}",
+                f"buffer_len={len(self.buffer)}",
+                flush=True,
+            )
+
+    def _add_c10_lode_online_samples(
+        self,
+        examples: torch.Tensor,
+        labels: torch.Tensor,
+        logits: torch.Tensor,
+    ) -> None:
+        """Update the CIFAR-10-only persistent class-balanced reservoir."""
+        if not self._use_cifar10_lode_derpp() or examples is None or examples.numel() == 0:
+            return
+
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+        partition_ready = bool(getattr(self, "_c10_lode_partition_ready", False))
+        if partition_ready:
+            _, start, online_capacity = self._c10_lode_partition_layout()
+            target_counts = self._c10_lode_reservoir_target_counts()
+            if not self._c10_lode_reservoir_slots:
+                self._rebuild_c10_lode_reservoir_slot_map()
+        else:
+            start = 0
+            online_capacity = capacity
+            target_counts = {}
+
+        if online_capacity <= 0:
+            return
+
+        examples = examples.detach().to(self.buffer.device)
+        labels = labels.detach().long().to(self.buffer.device)
+        logits = logits.detach().to(self.buffer.device)
+        task_labels = torch.full(
+            (examples.size(0),),
+            int(getattr(self, "current_task", 0)),
+            dtype=torch.long,
+            device=self.buffer.device,
+        )
+
+        if not hasattr(self.buffer, "examples"):
+            self.buffer.init_tensors(examples, labels, logits, task_labels, None)
+
+        for i in range(examples.size(0)):
+            cls = int(labels[i].item())
+            old_seen_cls = int(self._c10_lode_class_seen.get(cls, 0))
+            new_seen_cls = old_seen_cls + 1
+            self._c10_lode_class_seen[cls] = new_seen_cls
+
+            if not partition_ready:
+                seen = int(self._c10_lode_online_seen)
+                if seen < online_capacity:
+                    slot = seen
+                else:
+                    candidate = int(np.random.randint(0, seen + 1))
+                    if candidate >= online_capacity:
+                        self._c10_lode_online_seen += 1
+                        continue
+                    slot = candidate
+                index = start + slot
+            else:
+                quota = int(target_counts.get(cls, 0))
+                if quota <= 0:
+                    self._c10_lode_online_seen += 1
+                    continue
+
+                class_slots = self._c10_lode_reservoir_slots.setdefault(cls, [])
+                if len(class_slots) < quota:
+                    if self._c10_lode_reservoir_filled >= online_capacity:
+                        self._c10_lode_online_seen += 1
+                        continue
+                    index = start + int(self._c10_lode_reservoir_filled)
+                    self._c10_lode_reservoir_filled += 1
+                    class_slots.append(index)
+                else:
+                    candidate = int(np.random.randint(0, new_seen_cls))
+                    if candidate >= quota:
+                        self._c10_lode_online_seen += 1
+                        continue
+                    index = int(class_slots[candidate])
+
+            self.buffer.examples[index] = examples[i]
+            self.buffer.labels[index] = labels[i]
+            self.buffer.logits[index] = logits[i]
+            self.buffer.task_labels[index] = task_labels[i]
+            self._c10_lode_online_seen += 1
+
+        if not partition_ready:
+            self._c10_lode_reservoir_filled = min(
+                int(self._c10_lode_online_seen),
+                online_capacity,
+            )
+
+        physically_filled = start + int(self._c10_lode_reservoir_filled)
+        self.buffer.num_seen_examples = min(capacity, physically_filled)
+
+        if (
+            self._rded_debug
+            and self._c10_lode_reservoir_filled >= online_capacity
+            and not bool(getattr(self, "_c10_lode_online_full_announced", False))
+        ):
+            self._c10_lode_online_full_announced = True
+            counts = (
+                {
+                    int(cls): len(slots)
+                    for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
+                }
+                if partition_ready
+                else {}
+            )
+            print(
+                "[CIFAR10-LODE-ONLINE-FULL]",
+                f"task={int(getattr(self, 'current_task', 0))}",
+                f"protected={start}",
+                f"reservoir={int(self._c10_lode_reservoir_filled)}",
+                f"class_counts={counts}",
+                f"total={self.buffer.num_seen_examples}",
+                flush=True,
+            )
+
     def begin_task(self, dataset):
         if getattr(self, "_rded_debug", False):
             print(f"[DBG] ErRDED.begin_task called: current_task={getattr(self, 'current_task', None)}")
@@ -525,6 +1042,11 @@ class ErRDED(Er):
             super().begin_task(dataset)
         except Exception:
             pass
+
+        # CIFAR-10 LODE gets a protected-old / writable-current split.
+        # All other routes are untouched.
+        if self._use_cifar10_lode_derpp():
+            self._prepare_c10_lode_online_buffer()
 
         if self._tinyimg_cur_to_rded is None:
             return
@@ -725,6 +1247,328 @@ class ErRDED(Er):
                 )
         return mixed
 
+    def _is_cifar10_raw_selected_route(self) -> bool:
+        """True only for seq-CIFAR10 + raw-selected EBDR + protected replay."""
+        ds_name = str(
+            getattr(getattr(self, "dataset", None), "NAME", "")
+            or getattr(self.args, "dataset", "")
+            or ""
+        ).lower().replace("_", "-")
+        return (
+            ds_name in ("seq-cifar10", "cifar10")
+            and bool(getattr(self, "_rded_store_raw_selected", False))
+            and not bool(getattr(self, "_store_raw_replay", False))
+        )
+
+    def _use_cifar10_lode_derpp(self) -> bool:
+        """
+        Enable LODE-DER++ only for the isolated CIFAR-10 raw-selected path.
+
+        The explicit flag makes this experiment reversible, while the route
+        check guarantees that all other datasets and RDED modes execute the
+        pre-existing implementation byte-for-byte through _observe_existing().
+        """
+        return (
+            bool(getattr(self, "_c10_use_lode_derpp", False))
+            and self._is_cifar10_raw_selected_route()
+        )
+
+    def _c10_debug_enabled(self) -> bool:
+        return bool(getattr(self, "_rded_debug", False)) and self._is_cifar10_raw_selected_route()
+
+    def _c10_dbg_add(self, name: str, value: float, weight: int = 1) -> None:
+        if not np.isfinite(float(value)) or int(weight) <= 0:
+            return
+        slot = self._c10_dbg_epoch_stats.setdefault(name, [0.0, 0.0])
+        slot[0] += float(value) * int(weight)
+        slot[1] += int(weight)
+
+    def _c10_dbg_flush_epoch(self) -> None:
+        if not self._c10_debug_enabled() or self._c10_dbg_epoch_key is None:
+            return
+        if not self._c10_dbg_epoch_stats:
+            return
+
+        task_id, epoch_id = self._c10_dbg_epoch_key
+        parts = []
+        ordered = (
+            "current_local_ce", "current_seen_ce", "current_local_acc", "current_seen_acc",
+            "current_minus_old_margin", "current_old_win_pct",
+            "replay_seen_ce", "replay_seen_acc", "replay_past_ce", "paper_kl_taskaware",
+            "replay_correct_minus_new_margin", "replay_new_win_pct",
+        )
+        for name in ordered:
+            total, count = self._c10_dbg_epoch_stats.get(name, (0.0, 0.0))
+            if count > 0:
+                parts.append(f"{name}={total / count:.4f}")
+
+        print(
+            "[CIFAR10-EPOCH-DIAG]",
+            f"task={task_id}",
+            f"epoch={epoch_id}",
+            *parts,
+            flush=True,
+        )
+        self._c10_dbg_epoch_stats = {}
+
+    @torch.no_grad()
+    def _c10_dbg_record_batch(
+        self,
+        epoch,
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        start: int,
+        end: int,
+        buf_outputs: Optional[torch.Tensor],
+        buf_labels: Optional[torch.Tensor],
+        buf_logits: Optional[torch.Tensor],
+    ) -> None:
+        if not self._c10_debug_enabled():
+            return
+
+        epoch_id = int(epoch) if epoch is not None else -1
+        key = (int(getattr(self, "current_task", 0)), epoch_id)
+        if self._c10_dbg_epoch_key is None:
+            self._c10_dbg_epoch_key = key
+        elif self._c10_dbg_epoch_key != key:
+            self._c10_dbg_flush_epoch()
+            self._c10_dbg_epoch_key = key
+
+        n_cur = int(labels.numel())
+        if n_cur > 0 and end > start:
+            local = labels.long() - int(start)
+            valid = (local >= 0) & (local < (end - start))
+            if bool(valid.any()):
+                cur_local_logits = logits[valid, start:end]
+                cur_local_labels = local[valid]
+                self._c10_dbg_add(
+                    "current_local_ce",
+                    F.cross_entropy(cur_local_logits, cur_local_labels).item(),
+                    int(valid.sum().item()),
+                )
+                self._c10_dbg_add(
+                    "current_local_acc",
+                    (cur_local_logits.argmax(1) == cur_local_labels).float().mean().item(),
+                    int(valid.sum().item()),
+                )
+
+            seen_mask = (labels >= 0) & (labels < end)
+            if bool(seen_mask.any()):
+                cur_seen_logits = logits[seen_mask, :end]
+                cur_seen_labels = labels[seen_mask]
+                self._c10_dbg_add(
+                    "current_seen_ce",
+                    F.cross_entropy(cur_seen_logits, cur_seen_labels).item(),
+                    int(seen_mask.sum().item()),
+                )
+                self._c10_dbg_add(
+                    "current_seen_acc",
+                    (cur_seen_logits.argmax(1) == cur_seen_labels).float().mean().item(),
+                    int(seen_mask.sum().item()),
+                )
+
+            if start > 0:
+                new_best = logits[:, start:end].max(1).values
+                old_best = logits[:, :start].max(1).values
+                margin = new_best - old_best
+                self._c10_dbg_add("current_minus_old_margin", margin.mean().item(), n_cur)
+                self._c10_dbg_add("current_old_win_pct", (margin < 0).float().mean().item(), n_cur)
+
+        if buf_outputs is None or buf_labels is None or buf_outputs.numel() == 0:
+            return
+
+        seen_end = min(int(end), int(buf_outputs.size(1)))
+        replay_mask = (buf_labels >= 0) & (buf_labels < seen_end)
+        n_rep = int(replay_mask.sum().item())
+        if n_rep > 0:
+            rep_logits = buf_outputs[replay_mask, :seen_end]
+            rep_labels = buf_labels[replay_mask]
+            self._c10_dbg_add("replay_seen_ce", F.cross_entropy(rep_logits, rep_labels).item(), n_rep)
+            self._c10_dbg_add(
+                "replay_seen_acc",
+                (rep_logits.argmax(1) == rep_labels).float().mean().item(),
+                n_rep,
+            )
+
+        if start > 0:
+            past_mask = (buf_labels >= 0) & (buf_labels < start)
+            n_past = int(past_mask.sum().item())
+            if n_past > 0:
+                past_logits = buf_outputs[past_mask, :start]
+                past_labels = buf_labels[past_mask]
+                self._c10_dbg_add("replay_past_ce", F.cross_entropy(past_logits, past_labels).item(), n_past)
+
+                if end > start:
+                    rows = torch.arange(n_past, device=buf_outputs.device)
+                    correct = buf_outputs[past_mask][rows, past_labels]
+                    new_best = buf_outputs[past_mask, start:end].max(1).values
+                    margin = correct - new_best
+                    self._c10_dbg_add("replay_correct_minus_new_margin", margin.mean().item(), n_past)
+                    self._c10_dbg_add("replay_new_win_pct", (margin < 0).float().mean().item(), n_past)
+
+        if buf_logits is not None and buf_logits.shape == buf_outputs.shape:
+            self._c10_dbg_add(
+                "paper_kl_taskaware",
+                self._c10_task_aware_paper_loss(
+                    buf_outputs,
+                    buf_logits,
+                    buf_labels,
+                ).item(),
+                int(buf_labels.numel()),
+            )
+
+    @torch.no_grad()
+    def _c10_debug_buffer(self, tag: str, device: torch.device) -> None:
+        """Deterministic diagnostics on the complete protected buffer."""
+        if not self._c10_debug_enabled() or self.buffer.is_empty():
+            return
+
+        filled = min(
+            int(getattr(self.buffer, "_protected_filled", 0)),
+            int(getattr(self.buffer, "protected_size", 0)),
+            len(self.buffer),
+        )
+        if filled <= 0:
+            return
+
+        xs = self.buffer.examples[:filled].detach()
+        ys = self.buffer.labels[:filled].detach().long()
+        seen_end = int(getattr(self, "n_seen_classes", 0))
+        if seen_end <= 0:
+            return
+
+        mean, std = self._infer_dataset_norm_stats()
+        mean_t = std_t = None
+        if mean is not None and std is not None:
+            mean_t = torch.tensor(mean, device=device, dtype=xs.dtype).view(1, 3, 1, 1)
+            std_t = torch.tensor(std, device=device, dtype=xs.dtype).view(1, 3, 1, 1)
+
+        was_training = self.net.training
+        self.net.eval()
+        outs = []
+        bs = int(getattr(self.args, "batch_size", 128) or 128)
+        for st in range(0, filled, bs):
+            xb = xs[st:st + bs].to(device, non_blocking=True)
+            if mean_t is not None and std_t is not None:
+                xb = (xb - mean_t) / std_t
+            out = self._forward_unbiased(xb)
+            if isinstance(out, (tuple, list)):
+                out = out[0]
+            outs.append(out[:, :seen_end].detach().cpu())
+        self.net.train(was_training)
+
+        logits = torch.cat(outs, dim=0)
+        ys_cpu = ys.cpu()
+        pred = logits.argmax(1)
+        overall = (pred == ys_cpu).float().mean().item() * 100.0
+
+        per_class = {}
+        for c in sorted(int(v) for v in torch.unique(ys_cpu).tolist()):
+            mask = ys_cpu == c
+            per_class[c] = round((pred[mask] == ys_cpu[mask]).float().mean().item() * 100.0, 1)
+
+        cpt = int(self.cpt)
+        task_pred = logits.view(logits.size(0), -1, cpt).max(2).values.argmax(1)
+        task_true = torch.div(ys_cpu, cpt, rounding_mode="floor")
+        task_route = (task_pred == task_true).float().mean().item() * 100.0
+
+        target_agree = None
+        target_entropy = None
+        if hasattr(self.buffer, "logits") and self.buffer.logits is not None and self.buffer.logits.numel() > 0:
+            stored = self.buffer.logits[:filled, :seen_end].detach().cpu()
+            if stored.shape == logits.shape:
+                target_agree = (stored.argmax(1) == ys_cpu).float().mean().item() * 100.0
+                probs = F.softmax(stored / max(float(self._paper_loss_temp), 1e-6), dim=1)
+                target_entropy = (-(probs * probs.clamp_min(1e-12).log()).sum(1)).mean().item()
+
+        print(
+            "[CIFAR10-BUFFER-DIAG]",
+            f"tag={tag}",
+            f"task={int(getattr(self, 'current_task', 0))}",
+            f"n={filled}",
+            f"seen={seen_end}",
+            f"class_acc={overall:.2f}",
+            f"task_route_acc={task_route:.2f}",
+            f"per_class={per_class}",
+            f"stored_target_label_agree={None if target_agree is None else round(target_agree, 2)}",
+            f"stored_target_entropy={None if target_entropy is None else round(target_entropy, 4)}",
+            flush=True,
+        )
+
+        base = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        linear_layers = [m for m in base.modules() if isinstance(m, nn.Linear)]
+        if linear_layers:
+            head = linear_layers[-1]
+            norms = head.weight[:seen_end].detach().norm(dim=1).cpu().tolist()
+            bias = head.bias[:seen_end].detach().cpu().tolist() if head.bias is not None else None
+            print(
+                "[CIFAR10-HEAD-DIAG]",
+                f"tag={tag}",
+                f"weight_norms={[round(v, 4) for v in norms]}",
+                f"bias={None if bias is None else [round(v, 4) for v in bias]}",
+                flush=True,
+            )
+
+    @torch.no_grad()
+    def _c10_debug_test(self, dataset, tag: str, device: torch.device) -> None:
+        """Measure seen-test accuracy immediately before and after balance training."""
+        if not self._c10_debug_enabled():
+            return
+        loaders = getattr(dataset, "test_loaders", None)
+        if not loaders:
+            return
+
+        seen_end = int(getattr(self, "n_seen_classes", 0))
+        cpt = int(self.cpt)
+        n_seen_tasks = max(1, int(getattr(self, "current_task", 0)) + 1)
+        loaders = list(loaders)[:n_seen_tasks]
+
+        was_training = self.net.training
+        self.net.eval()
+        class_accs, task_accs = [], []
+        pred_task_counts = torch.zeros(n_seen_tasks, dtype=torch.long)
+
+        for loader in loaders:
+            correct_class = correct_task = total = 0
+            for batch in loader:
+                if not isinstance(batch, (tuple, list)) or len(batch) < 2:
+                    continue
+                xb = batch[0].to(device, non_blocking=True)
+                yb = batch[1].long().to(device)
+                out = self._forward_unbiased(xb)
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+                out = out[:, :seen_end]
+
+                pred = out.argmax(1)
+                correct_class += int((pred == yb).sum().item())
+
+                task_id = torch.div(yb, cpt, rounding_mode="floor")
+                local_start = task_id * cpt
+                rows = torch.arange(yb.size(0), device=device)
+                split = out.view(out.size(0), n_seen_tasks, cpt)
+                local_pred = split[rows, task_id].argmax(1) + local_start
+                correct_task += int((local_pred == yb).sum().item())
+
+                pred_task = split.max(2).values.argmax(1).detach().cpu()
+                pred_task_counts += torch.bincount(pred_task, minlength=n_seen_tasks)
+                total += int(yb.numel())
+
+            class_accs.append(100.0 * correct_class / max(total, 1))
+            task_accs.append(100.0 * correct_task / max(total, 1))
+
+        self.net.train(was_training)
+        print(
+            "[CIFAR10-TEST-DIAG]",
+            f"tag={tag}",
+            f"task={int(getattr(self, 'current_task', 0))}",
+            f"class_il={[round(v, 2) for v in class_accs]}",
+            f"class_il_mean={sum(class_accs) / max(len(class_accs), 1):.2f}",
+            f"task_il={[round(v, 2) for v in task_accs]}",
+            f"predicted_task_counts={pred_task_counts.tolist()}",
+            flush=True,
+        )
+
     def _consolidate_buffer(self, device: torch.device) -> None:
         if self.buffer.is_empty() or self._balance_steps <= 0:
             return
@@ -738,6 +1582,9 @@ class ErRDED(Er):
 
         was_training = self.net.training
         self.net.train()
+        dbg_balance_loss = 0.0
+        dbg_balance_acc = 0.0
+        dbg_balance_n = 0
         try:
             for _ in range(int(self._balance_steps)):
                 replay = self._sample_replay(device, batch_size)
@@ -779,6 +1626,15 @@ class ErRDED(Er):
                         cutmix_targets,
                     )
 
+                if self._c10_debug_enabled():
+                    with torch.no_grad():
+                        n_dbg = int(replay_labels.numel())
+                        dbg_balance_loss += float(loss.detach().item()) * n_dbg
+                        dbg_balance_acc += float(
+                            (replay_logits.argmax(1) == replay_labels).float().mean().item()
+                        ) * n_dbg
+                        dbg_balance_n += n_dbg
+
                 loss.backward()
                 self.opt.step()
         finally:
@@ -786,6 +1642,17 @@ class ErRDED(Er):
                 if lr is not None:
                     group["lr"] = lr
             self.net.train(was_training)
+
+        if self._c10_debug_enabled():
+            print(
+                "[CIFAR10-BALANCE-DIAG]",
+                f"task={int(getattr(self, 'current_task', 0))}",
+                f"steps={int(self._balance_steps)}",
+                f"mean_loss={dbg_balance_loss / max(dbg_balance_n, 1):.4f}",
+                f"sampled_buffer_acc={100.0 * dbg_balance_acc / max(dbg_balance_n, 1):.2f}",
+                f"lr_scale={self._balance_lr_scale}",
+                flush=True,
+            )
 
     def _soft_cutmix_batch(self, inputs: torch.Tensor, labels: torch.Tensor, num_classes: int):
         """
@@ -887,10 +1754,18 @@ class ErRDED(Er):
 
 
     def _get_rded_protected_budget(self) -> int:
+        capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
+
+        # CIFAR-10 raw-selected LODE only: reserve exactly half of the existing
+        # buffer for EBDR. The other half is a persistent sequence-wide
+        # reservoir. Every non-LODE and non-CIFAR10 route keeps the old logic.
+        if self._use_cifar10_lode_derpp():
+            return max(1, capacity // 2)
+
         budget = int(getattr(self, "_rded_protected_budget", 0))
         if budget <= 0:
             budget = int(getattr(self.args, "buffer_size", 0))
-        return max(1, min(budget, int(getattr(self.buffer, "buffer_size", self.args.buffer_size))))
+        return max(1, min(budget, capacity))
 
 
     def _adaptive_target_counts(self, seen_classes: List[int], budget: int) -> Dict[int, int]:
@@ -1079,6 +1954,230 @@ class ErRDED(Er):
             )
 
 
+
+    def _select_c10_boundary_mixed_rded(
+        self,
+        xs: torch.Tensor,
+        ys: torch.Tensor,
+        requested_counts: Dict[int, int],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        CIFAR-10 raw-selected LODE route only.
+
+        Build each protected class subset from two complementary parts:
+
+          * easy/RDED half: high-margin, correctly classified samples;
+          * boundary half: correctly classified samples from the lower-middle
+            margin range, excluding the most ambiguous tail.
+
+        The selected samples are interleaved boundary/easy.  The adaptive
+        buffer rebuild keeps a prefix when class quotas shrink, so this order
+        preserves an approximately 50/50 mixture at later tasks instead of
+        silently keeping only the easy half.
+
+        No extra memory is used: the larger tensor exists only temporarily at
+        end_task, and the protected buffer still receives exactly its original
+        quota.
+        """
+        if xs is None or ys is None or xs.numel() == 0 or ys.numel() == 0:
+            return xs, ys
+        if not self._use_cifar10_lode_derpp():
+            return xs, ys
+
+        requested_counts = {
+            int(c): max(0, int(n)) for c, n in requested_counts.items() if int(n) > 0
+        }
+        if not requested_counts:
+            return xs[:0], ys[:0]
+
+        was_training = self.net.training
+        self.net.eval()
+        logits_chunks: List[torch.Tensor] = []
+        bs = int(getattr(self.args, "batch_size", 128) or 128)
+
+        with torch.no_grad():
+            for st in range(0, int(xs.size(0)), bs):
+                xb_raw = xs[st:st + bs].to(device, non_blocking=True)
+                xb = apply_transform(xb_raw, transform=self.transform)
+                logits_chunks.append(self._forward_unbiased(xb).detach().cpu())
+
+        self.net.train(was_training)
+        if not logits_chunks:
+            return xs, ys
+
+        logits = torch.cat(logits_chunks, dim=0)
+        ys_cpu = ys.detach().long().cpu()
+        seen_end = min(
+            int(logits.size(1)),
+            max(int(getattr(self, "n_seen_classes", 0)), int(ys_cpu.max().item()) + 1),
+        )
+        if seen_end <= 1:
+            return xs, ys
+
+        seen_logits = logits[:, :seen_end]
+        pred = seen_logits.argmax(dim=1)
+        true_logits = seen_logits.gather(1, ys_cpu.view(-1, 1)).squeeze(1)
+        other_logits = seen_logits.clone()
+        other_logits.scatter_(1, ys_cpu.view(-1, 1), float("-inf"))
+        margins = true_logits - other_logits.max(dim=1).values
+
+        chosen_global: List[int] = []
+        debug_parts = []
+
+        for c in sorted(requested_counts):
+            need = int(requested_counts[c])
+            cls_idx = torch.nonzero(ys_cpu == c, as_tuple=False).view(-1)
+            if need <= 0 or cls_idx.numel() == 0:
+                continue
+
+            need = min(need, int(cls_idx.numel()))
+            cls_margin = margins.index_select(0, cls_idx)
+            cls_correct = pred.index_select(0, cls_idx).eq(c)
+            correct_local = torch.nonzero(cls_correct, as_tuple=False).view(-1)
+
+            # Requested final composition: for an odd quota, give the extra
+            # slot to boundary coverage (e.g. 25 -> 12 easy + 13 boundary).
+            easy_need = need // 2
+            boundary_need = need - easy_need
+
+            selected_local: List[int] = []
+            easy_local: List[int] = []
+            boundary_local: List[int] = []
+
+            if correct_local.numel() > 0:
+                correct_margins = cls_margin.index_select(0, correct_local)
+
+                # Easy half: largest margins.  A tiny RDED-rank tie breaker
+                # preserves the original backend preference when margins tie.
+                easy_order = torch.argsort(correct_margins, descending=True)
+                easy_take = min(easy_need, int(easy_order.numel()))
+                easy_local = correct_local.index_select(0, easy_order[:easy_take]).tolist()
+
+                easy_set = set(int(i) for i in easy_local)
+                remaining_correct = torch.tensor(
+                    [int(i) for i in correct_local.tolist() if int(i) not in easy_set],
+                    dtype=torch.long,
+                )
+
+                if remaining_correct.numel() > 0 and boundary_need > 0:
+                    rem_margins = cls_margin.index_select(0, remaining_correct)
+                    rem_order = torch.argsort(rem_margins, descending=False)
+                    remaining_correct = remaining_correct.index_select(0, rem_order)
+                    rem_margins = rem_margins.index_select(0, rem_order)
+
+                    # Exclude the lowest 10% of the correctly classified
+                    # remainder.  These are the most ambiguous/noisy points.
+                    # Select boundary samples around the 35th percentile,
+                    # which is difficult enough to define a boundary without
+                    # concentrating on extreme outliers.
+                    n_rem = int(remaining_correct.numel())
+                    low = min(n_rem - 1, int(np.floor(0.10 * n_rem)))
+                    high = max(low + 1, int(np.ceil(0.65 * n_rem)))
+                    high = min(n_rem, high)
+                    band = remaining_correct[low:high]
+                    band_margins = rem_margins[low:high]
+
+                    if band.numel() > 0:
+                        target_pos = min(
+                            int(band.numel()) - 1,
+                            max(0, int(round(0.35 * (int(band.numel()) - 1)))),
+                        )
+                        target_margin = band_margins[target_pos]
+                        boundary_order = torch.argsort((band_margins - target_margin).abs())
+                        take = min(boundary_need, int(boundary_order.numel()))
+                        boundary_local = band.index_select(0, boundary_order[:take]).tolist()
+
+            # Fallbacks keep the exact quota even when the model has few
+            # correct candidates.  They preserve RDED output order and never
+            # duplicate a sample.
+            already = set(int(i) for i in easy_local + boundary_local)
+            if len(boundary_local) < boundary_need:
+                candidates = [
+                    int(i) for i in range(int(cls_idx.numel())) if int(i) not in already
+                ]
+                add = candidates[: boundary_need - len(boundary_local)]
+                boundary_local.extend(add)
+                already.update(add)
+
+            if len(easy_local) < easy_need:
+                candidates = [
+                    int(i) for i in range(int(cls_idx.numel())) if int(i) not in already
+                ]
+                add = candidates[: easy_need - len(easy_local)]
+                easy_local.extend(add)
+                already.update(add)
+
+            # Interleave boundary and easy so future prefix truncation keeps
+            # both types.  Boundary starts first because odd quotas assign it
+            # the extra slot.
+            for i in range(max(len(boundary_local), len(easy_local))):
+                if i < len(boundary_local):
+                    selected_local.append(int(boundary_local[i]))
+                if i < len(easy_local):
+                    selected_local.append(int(easy_local[i]))
+
+            if len(selected_local) < need:
+                already = set(selected_local)
+                selected_local.extend(
+                    int(i)
+                    for i in range(int(cls_idx.numel()))
+                    if int(i) not in already
+                )
+
+            selected_local = selected_local[:need]
+            selected_tensor = torch.tensor(selected_local, dtype=torch.long)
+            selected_global = cls_idx.index_select(0, selected_tensor)
+            chosen_global.extend(int(i) for i in selected_global.tolist())
+
+            if self._rded_debug:
+                easy_m = [float(cls_margin[i].item()) for i in easy_local[:easy_need]]
+                boundary_m = [float(cls_margin[i].item()) for i in boundary_local[:boundary_need]]
+                debug_parts.append(
+                    (
+                        c,
+                        need,
+                        len(easy_local[:easy_need]),
+                        len(boundary_local[:boundary_need]),
+                        float(np.mean(easy_m)) if easy_m else float("nan"),
+                        float(np.mean(boundary_m)) if boundary_m else float("nan"),
+                        int(correct_local.numel()),
+                        int(cls_idx.numel()),
+                    )
+                )
+
+        if not chosen_global:
+            return xs[:0], ys[:0]
+
+        chosen = torch.tensor(chosen_global, dtype=torch.long, device=xs.device)
+        xs_out = xs.index_select(0, chosen)
+        ys_out = ys.index_select(0, chosen.to(ys.device))
+
+        if self._rded_debug:
+            summary = {
+                int(c): {
+                    "keep": int(need),
+                    "easy": int(ne),
+                    "boundary": int(nb),
+                    "easy_margin": round(float(em), 4) if np.isfinite(em) else None,
+                    "boundary_margin": round(float(bm), 4) if np.isfinite(bm) else None,
+                    "correct_pool": int(ncorr),
+                    "pool": int(npool),
+                }
+                for c, need, ne, nb, em, bm, ncorr, npool in debug_parts
+            }
+            print(
+                "[CIFAR10-EBDR-BOUNDARY-MIX]",
+                f"task={int(self.current_task)}",
+                f"seen_end={seen_end}",
+                f"selected={int(xs_out.size(0))}",
+                f"classes={summary}",
+                flush=True,
+            )
+
+        return xs_out, ys_out
+
+
     def _patch_average_logits_for_composites(
         self,
         xs_raw: torch.Tensor,
@@ -1217,14 +2316,30 @@ class ErRDED(Er):
 
         rded_teacher = self._make_current_model_rded_scorer(device)
         self._rded.cfg["teacher_model"] = rded_teacher
+
+        # CIFAR-10 raw-selected route only:
+        # rank raw images using only classes learned so far. This prevents
+        # untrained future-class logits from affecting selection scores.
+        if self._is_cifar10_raw_selected_route():
+            self._rded.cfg["raw_score_seen_classes"] = int(self.n_seen_classes)
+
+        # Boundary-mixed EBDR needs a temporary candidate pool.  The
+        # persistent buffer size is unchanged; only end_task selection sees
+        # up to 2x candidates per current class.
+        distill_per_class = int(per_class)
+        if self._use_cifar10_lode_derpp():
+            max_pool = int(getattr(self.args, "rded_mipc", 300) or 300)
+            distill_per_class = min(max_pool, max(int(per_class), 2 * int(per_class)))
+
         try:
             synth_ds = self._rded.distill(
                 distill_ds_rded,
-                per_class=per_class,
+                per_class=distill_per_class,
                 device=str(device),
             )
         finally:
             self._rded.cfg.pop("teacher_model", None)
+            self._rded.cfg.pop("raw_score_seen_classes", None)
             del rded_teacher
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1254,6 +2369,26 @@ class ErRDED(Er):
                     xs = F.interpolate(xs, size=(H, W), mode="bilinear", align_corners=False)
         except Exception:
             pass
+
+        # Convert the temporary pool into the exact protected quota.
+        # This is isolated to the CIFAR-10 raw-selected LODE route.
+        if self._use_cifar10_lode_derpp():
+            if self._rded_adaptive_quota and target_counts is not None:
+                requested_current = {
+                    int(c): int(target_counts.get(int(c), 0))
+                    for c in current_classes
+                    if int(target_counts.get(int(c), 0)) > 0
+                }
+            else:
+                requested_current = {int(c): int(per_class) for c in current_classes}
+            xs, ys = self._select_c10_boundary_mixed_rded(
+                xs=xs,
+                ys=ys,
+                requested_counts=requested_current,
+                device=device,
+            )
+            if xs.numel() == 0:
+                return
 
         current_filled = int(getattr(self.buffer, "_protected_filled", 0))
         capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
@@ -1369,7 +2504,14 @@ class ErRDED(Er):
         device = next(self.net.parameters()).device
         was_training = self.net.training
 
-        if self._store_raw_replay:
+        if self._use_cifar10_lode_derpp():
+            # CIFAR-10 LODE only: preserve the reservoir suffix permanently and
+            # rebuild only the half-buffer EBDR prefix.
+            if int(getattr(self, "current_task", 0)) == 0:
+                self._stage_c10_lode_task1_reservoir_suffix()
+            self._add_rded_current_task_to_protected_buffer(dataset, device)
+            self._finalize_c10_lode_persistent_partition()
+        elif self._store_raw_replay:
             self._xder_reduce_old_buffer()
             self._xder_add_current_task_to_buffer(dataset, device)
         else:
@@ -1378,8 +2520,21 @@ class ErRDED(Er):
         if float(self._der_weight) != 0.0:
             self._xder_update_future_past_logits(device)
 
-        if int(getattr(self, "_balance_steps", 0)) > 0:
+        # Flush the final training epoch and inspect the exact model before balance.
+        self._c10_dbg_flush_epoch()
+        self._c10_dbg_epoch_key = None
+        self._c10_debug_test(dataset, "pre_balance", device)
+        self._c10_debug_buffer("pre_balance", device)
+
+        if (
+            not self._use_cifar10_lode_derpp()
+            and int(getattr(self, "_balance_steps", 0)) > 0
+        ):
             self._consolidate_buffer(device)
+
+        # This directly measures the gain or damage caused by balance steps.
+        self._c10_debug_test(dataset, "post_balance", device)
+        self._c10_debug_buffer("post_balance", device)
 
         self.update_counter = torch.zeros(
             int(getattr(self.args, "buffer_size", 0) or 0),
@@ -1489,7 +2644,353 @@ class ErRDED(Er):
         return F.kl_div(student_log_probs, soft_targets, reduction="batchmean") * (temp * temp)
 
 
+    def _c10_task_aware_paper_loss(
+        self,
+        student_logits: torch.Tensor,
+        stored_logits: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        CIFAR-10 raw-selected route only.
+
+        For a replay sample from task t, compare soft targets only over classes
+        that existed when task t finished:
+            classes [0, (t + 1) * cpt)
+
+        Task id is derived from the global hard class label, so this does not
+        depend on optional buffer task-label metadata.
+        """
+        if (
+            student_logits.numel() == 0
+            or stored_logits.numel() == 0
+            or labels.numel() == 0
+        ):
+            return student_logits.new_zeros(())
+
+        temp = max(float(self._paper_loss_temp), 1e-6)
+        cpt = max(1, int(self.cpt))
+        max_c = min(int(student_logits.size(1)), int(stored_logits.size(1)))
+        if max_c <= 0:
+            return student_logits.new_zeros(())
+
+        labels = labels.long()
+        task_ids = torch.div(labels, cpt, rounding_mode="floor")
+
+        weighted_sum = student_logits.new_zeros(())
+        valid_count = 0
+
+        for task_id in torch.unique(task_ids).tolist():
+            task_id = int(task_id)
+            if task_id < 0:
+                continue
+
+            mask = task_ids == task_id
+            n_group = int(mask.sum().item())
+            if n_group <= 0:
+                continue
+
+            end_c = min((task_id + 1) * cpt, max_c)
+            if end_c <= 0:
+                continue
+
+            student_sub = student_logits[mask, :end_c]
+            stored_sub = stored_logits[mask, :end_c].detach()
+
+            soft_targets = F.softmax(stored_sub / temp, dim=1)
+            student_log_probs = F.log_softmax(student_sub / temp, dim=1)
+
+            group_kl = F.kl_div(
+                student_log_probs,
+                soft_targets,
+                reduction="batchmean",
+            ) * (temp * temp)
+
+            weighted_sum = weighted_sum + group_kl * n_group
+            valid_count += n_group
+
+        if valid_count <= 0:
+            return student_logits.new_zeros(())
+        return weighted_sum / float(valid_count)
+
+
+    @staticmethod
+    def _lode_group_logits(
+        logits: torch.Tensor,
+        old_end: int,
+    ) -> torch.Tensor:
+        """Build the official two-group LODE logits: old classes vs remaining classes."""
+        old_end = int(old_end)
+        total_classes = int(logits.size(1))
+
+        if old_end <= 0 or old_end >= total_classes:
+            raise ValueError(
+                f"LODE requires 0 < old_end < num_classes, got "
+                f"old_end={old_end}, num_classes={total_classes}."
+            )
+
+        # Official LODE uses log-mean-exp, not plain log-sum-exp.
+        # Subtracting log(group_size) removes the artificial prior caused by
+        # unequal old/new group sizes (e.g. 2-vs-8 or 8-vs-2 classes).
+        old_count = old_end
+        new_count = total_classes - old_end
+        old_group = (
+            torch.logsumexp(logits[:, :old_end], dim=1)
+            - float(np.log(old_count))
+        )
+        new_group = (
+            torch.logsumexp(logits[:, old_end:], dim=1)
+            - float(np.log(new_count))
+        )
+        return torch.stack((old_group, new_group), dim=1)
+
+    @staticmethod
+    def _lode_intra_class_loss(
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        old_end: int,
+    ) -> torch.Tensor:
+        """Official LODE intra-group CE over current-and-future class outputs."""
+        masked_logits = logits.clone()
+        masked_logits[:, :int(old_end)] = -1e9
+        return F.cross_entropy(masked_logits, labels.long())
+
+    def _sample_c10_lode_replay(
+        self,
+        size: int,
+        device: torch.device,
+        source: str = "mixed",
+    ):
+        """Sample CIFAR-10 LODE memory by region.
+
+        source="mixed": equal EBDR/reservoir hard-label replay.
+        source="reservoir": balanced persistent reservoir only for DER MSE.
+        source="ebdr": protected EBDR only for paper soft-target KL.
+        """
+        if self.buffer.is_empty() or not hasattr(self.buffer, "logits"):
+            return None
+        if not hasattr(self.buffer, "examples") or not hasattr(self.buffer, "labels"):
+            return None
+
+        size = max(1, int(size))
+        source = str(source).lower()
+
+        if bool(getattr(self, "_c10_lode_partition_ready", False)):
+            ebdr_budget, reservoir_start, reservoir_capacity = self._c10_lode_partition_layout()
+            protected_count = min(
+                int(getattr(self.buffer, "_protected_filled", 0)),
+                ebdr_budget,
+            )
+            reservoir_count = min(
+                int(getattr(self, "_c10_lode_reservoir_filled", 0)),
+                reservoir_capacity,
+            )
+        else:
+            protected_count = 0
+            reservoir_start = 0
+            reservoir_count = int(getattr(self, "_c10_lode_reservoir_filled", 0))
+
+        def sample_region(start_idx: int, count: int, n: int) -> torch.Tensor:
+            if count <= 0 or n <= 0:
+                return torch.empty(0, dtype=torch.long, device=self.buffer.device)
+            if count >= n:
+                rel = torch.randperm(count, device=self.buffer.device)[:n]
+            else:
+                rel = torch.randint(
+                    low=0,
+                    high=count,
+                    size=(n,),
+                    device=self.buffer.device,
+                )
+            return rel.long() + int(start_idx)
+
+        if source == "reservoir":
+            indexes = sample_region(reservoir_start, reservoir_count, size)
+        elif source == "ebdr":
+            indexes = sample_region(0, protected_count, size)
+        elif source == "mixed":
+            if protected_count > 0 and reservoir_count > 0:
+                n_protected = size // 2
+                n_reservoir = size - n_protected
+                indexes = torch.cat(
+                    (
+                        sample_region(0, protected_count, n_protected),
+                        sample_region(reservoir_start, reservoir_count, n_reservoir),
+                    ),
+                    dim=0,
+                )
+                indexes = indexes[
+                    torch.randperm(indexes.numel(), device=indexes.device)
+                ]
+            elif protected_count > 0:
+                indexes = sample_region(0, protected_count, size)
+            else:
+                indexes = sample_region(reservoir_start, reservoir_count, size)
+        else:
+            raise ValueError(f"Unknown CIFAR-10 LODE replay source: {source}")
+
+        if indexes.numel() == 0:
+            return None
+
+        buf_inputs = apply_transform(
+            self.buffer.examples.index_select(
+                0,
+                indexes.to(self.buffer.examples.device),
+            ),
+            transform=self.transform,
+        ).to(device)
+        buf_labels = self.buffer.labels.index_select(
+            0,
+            indexes.to(self.buffer.labels.device),
+        ).long().to(device)
+        buf_logits = self.buffer.logits.index_select(
+            0,
+            indexes.to(self.buffer.logits.device),
+        ).to(device)
+        return buf_inputs, buf_labels, buf_logits
+
+    def _observe_c10_lode_derpp(
+        self,
+        inputs: torch.Tensor,
+        labels: torch.Tensor,
+        not_aug_inputs: torch.Tensor,
+        epoch=None,
+    ) -> float:
+        """
+        CIFAR-10 raw-selected EBDR + LODE-DER++ with a shared 500-slot buffer.
+
+        Protected prefix: persistent, class-balanced EBDR-selected samples.
+        Writable suffix: persistent class-balanced reservoir with historical logits.
+        Hard-label CE uses both regions; DER MSE uses the reservoir region only;
+        paper KL uses the EBDR region only.
+        """
+        device = self._get_device()
+        labels = labels.long()
+
+        self.opt.zero_grad(set_to_none=True)
+        outputs = self._forward_unbiased(inputs)
+
+        task_id = int(getattr(self, "current_task", 0))
+        cpt = max(1, int(self.cpt))
+        old_end = task_id * cpt
+
+        # Current-stream objective.
+        if task_id <= 0:
+            loss = self.loss(outputs, labels)
+        else:
+            group_logits = self._lode_group_logits(outputs, old_end)
+            group_targets = torch.ones(
+                outputs.size(0),
+                dtype=torch.long,
+                device=outputs.device,
+            )
+            inter_loss = F.cross_entropy(group_logits, group_targets)
+            intra_loss = self._lode_intra_class_loss(outputs, labels, old_end)
+            loss = (
+                (self._c10_lode_rho / float(task_id)) * inter_loss
+                + self._c10_lode_c * intra_loss
+            )
+
+        replay_for_diag = None
+
+        # Official DER++ replay terms are active whenever any stored samples exist,
+        # including during Task 1 after the online suffix receives its first batch.
+        replay_ce_batch = self._sample_c10_lode_replay(
+            int(getattr(self.args, "minibatch_size", 32)),
+            device,
+            source="mixed",
+        )
+        if replay_ce_batch is not None:
+            buf_inputs_ce, buf_labels_ce, buf_logits_ce = replay_ce_batch
+            buf_outputs_ce = self._forward_unbiased(buf_inputs_ce)
+            loss = loss + self._c10_lode_beta * self.loss(
+                buf_outputs_ce,
+                buf_labels_ce,
+            )
+            replay_for_diag = (buf_outputs_ce, buf_labels_ce, buf_logits_ce)
+
+        replay_mse_batch = self._sample_c10_lode_replay(
+            int(getattr(self.args, "minibatch_size", 32)),
+            device,
+            source="reservoir",
+        )
+        if replay_mse_batch is not None:
+            buf_inputs_mse, buf_labels_mse, buf_logits_mse = replay_mse_batch
+            buf_outputs_mse = self._forward_unbiased(buf_inputs_mse)
+            loss = loss + self._c10_lode_alpha * F.mse_loss(
+                buf_outputs_mse,
+                buf_logits_mse,
+            )
+            replay_for_diag = (buf_outputs_mse, buf_labels_mse, buf_logits_mse)
+
+        # Activate the EBDR paper soft-target loss only on protected EBDR
+        # exemplars. Reservoir logits remain reserved for DER's historical MSE.
+        if float(self._paper_loss_weight) != 0.0:
+            replay_ebdr_batch = self._sample_c10_lode_replay(
+                int(getattr(self.args, "minibatch_size", 32)),
+                device,
+                source="ebdr",
+            )
+            if replay_ebdr_batch is not None:
+                ebdr_inputs, ebdr_labels, ebdr_targets = replay_ebdr_batch
+                ebdr_outputs = self._forward_unbiased(ebdr_inputs)
+                loss = loss + self._paper_loss_weight * self._c10_task_aware_paper_loss(
+                    ebdr_outputs,
+                    ebdr_targets,
+                    ebdr_labels,
+                )
+
+        start = int(self.n_past_classes)
+        end = int(self.n_seen_classes)
+        if replay_for_diag is None:
+            diag_outputs = diag_labels = diag_logits = None
+        else:
+            diag_outputs, diag_labels, diag_logits = replay_for_diag
+
+        self._c10_dbg_record_batch(
+            epoch=epoch,
+            logits=outputs,
+            labels=labels,
+            start=start,
+            end=end,
+            buf_outputs=diag_outputs,
+            buf_labels=diag_labels,
+            buf_logits=diag_logits,
+        )
+
+        loss.backward()
+        self.opt.step()
+
+        # Match DER++: store the raw current sample and its pre-update logits after
+        # every optimization step. These writes are restricted to the suffix.
+        self._add_c10_lode_online_samples(
+            examples=not_aug_inputs,
+            labels=labels,
+            logits=outputs,
+        )
+
+        return float(loss.detach().item())
+
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
+        if self._use_cifar10_lode_derpp():
+            kwargs.pop("task_id", None)
+            return self._observe_c10_lode_derpp(
+                inputs=inputs,
+                labels=labels,
+                not_aug_inputs=not_aug_inputs,
+                epoch=epoch,
+            )
+
+        # Every non-LODE path, including all non-CIFAR10 datasets, executes
+        # the exact pre-existing ER_RDED observe implementation.
+        return self._observe_existing(
+            inputs=inputs,
+            labels=labels,
+            not_aug_inputs=not_aug_inputs,
+            epoch=epoch,
+            **kwargs,
+        )
+
+    def _observe_existing(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
         kwargs.pop("task_id", None)
 
         device = self._get_device()
@@ -1538,10 +3039,20 @@ class ErRDED(Er):
                     loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
 
                 if float(self._paper_loss_weight) != 0.0:
-                    loss = loss + self._paper_loss_weight * self._paper_replay_soft_loss(
-                        buf_outputs,
-                        buf_logits,
-                    )
+                    if self._is_cifar10_raw_selected_route():
+                        paper_loss = self._c10_task_aware_paper_loss(
+                            buf_outputs,
+                            buf_logits,
+                            buf_labels,
+                        )
+                    else:
+                        # Preserve the existing paper-loss behavior for every
+                        # non-CIFAR10/raw-selected route.
+                        paper_loss = self._paper_replay_soft_loss(
+                            buf_outputs,
+                            buf_logits,
+                        )
+                    loss = loss + self._paper_loss_weight * paper_loss
                 if int(self.n_past_classes) > 0:
                     past_mask = buf_labels < int(self.n_past_classes)
                     if bool(past_mask.any()):
@@ -1599,6 +3110,17 @@ class ErRDED(Er):
             mask = constr > 0
             if bool(mask.any()):
                 loss = loss + self._constr_eta * constr[mask].mean()
+
+        self._c10_dbg_record_batch(
+            epoch=epoch,
+            logits=logits,
+            labels=labels,
+            start=start,
+            end=end,
+            buf_outputs=buf_outputs,
+            buf_labels=buf_labels,
+            buf_logits=buf_logits if 'buf_logits' in locals() else None,
+        )
 
         loss.backward()
         self.opt.step()
