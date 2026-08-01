@@ -1,6 +1,4 @@
 from __future__ import annotations
-import os
-import sys
 import copy
 from typing import Any, Dict, Optional, List
 
@@ -11,18 +9,12 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as tv_transforms
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-RDED_DIR = os.path.join(PROJECT_ROOT, "RDED")
-for extra in (PROJECT_ROOT, RDED_DIR):
-    if extra not in sys.path:
-        sys.path.insert(0, extra)
-
 from .er import Er
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
 from utils.augmentations import apply_transform
-from validation.utils import ShufflePatches
 from cl_utils.rded_adapter import RDEDDistiller
+from cl_utils.replay_synthesis import ShufflePatches
 
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)

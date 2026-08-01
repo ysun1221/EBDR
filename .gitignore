@@ -24,3 +24,4 @@ hf_cache/
 *.safetensors
 hf_cache/
 *.log
+benchmark_results/*.out

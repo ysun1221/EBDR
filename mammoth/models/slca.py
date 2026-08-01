@@ -23,7 +23,7 @@ import torch
 from utils.conf import get_device
 from models.slca_utils.slca import SLCA_Model
 import torch.nn as nn
-from synthesize.utils import load_model as rded_load_model
+from cl_utils.replay_synthesis import load_model as rded_load_model
 
 
 class SLCA(ContinualModel):

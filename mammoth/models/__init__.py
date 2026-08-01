@@ -12,7 +12,10 @@ import importlib
 import inspect
 
 mammoth_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+repository_path = os.path.dirname(mammoth_path)
 sys.path.append(mammoth_path)
+if repository_path not in sys.path:
+    sys.path.append(repository_path)
 os.chdir(mammoth_path)
 
 from models.utils.continual_model import ContinualModel

@@ -1,10 +1,8 @@
 # RDED_CL/cl_utils/rded-adapter.py
 from __future__ import annotations
 from typing import Any, Callable, Dict, Optional, Tuple
-import os, sys, importlib
 import torch
 from torch.utils.data import DataLoader, TensorDataset, IterableDataset
-from pathlib import Path
 
 class RDEDDistiller:
     # cfg: dict of rded hyperparameters
@@ -17,15 +15,9 @@ class RDEDDistiller:
         self.cfg = dict(cfg or {})
         if gather_bs is not None:
             self.cfg["gather_bs"] = gather_bs
-        self.rded_root = Path(
-            rded_root or os.environ.get("RDED_ROOT", "")
-        ).resolve() if (rded_root or os.environ.get("RDED_ROOT")) else None
-        if self.rded_root is not None:
-            for extra in (self.rded_root, self.rded_root / "RDED"):
-                if extra.exists():
-                    ep = extra.as_posix()
-                    if ep not in sys.path:
-                        sys.path.insert(0, ep)
+        # Kept in the constructor for command-line compatibility. Synthesis is
+        # internal now, so no repository path or sys.path mutation is needed.
+        self.rded_root = rded_root
         self.backend = backend or self._resolve_backend()
 
     # distill dataset into small class balanced tensordataset
@@ -73,9 +65,7 @@ class RDEDDistiller:
                 print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
             raise RuntimeError(
-                "RDED Python backend could not be imported. "
-                "Subprocess fallback has been removed. "
-                "Check rded_root / PYTHONPATH and make sure RDED.synthesize.api.distill_dataset is importable."
+                "The internal replay synthesis backend could not be loaded."
             )
 
         if bool(self.cfg.get("debug", False)):
@@ -190,53 +180,9 @@ class RDEDDistiller:
 
     
     def _resolve_backend(self) -> Optional[Callable]:
-        if self.rded_root is not None:
-            r = self.rded_root.as_posix()
-            if r not in sys.path:
-                sys.path.insert(0, r)
+        from cl_utils.replay_synthesis import distill_dataset
 
-        candidates = [
-            ("RDED.synthesize.api", "distill_dataset"),
-            ("synthesize.api", "distill_dataset"),
-            ("scripts.api", "distill_dataset"),
-            ("api", "distill_dataset"),
-            ("runner", "distill"),
-            ("main", "distill"),
-        ]
-
-        for path, name in candidates:
-            try:
-                old_argv = sys.argv
-                sys.argv = [old_argv[0]]
-
-                if self.cfg.get("debug", False):
-                    print(f"[RDEDDistiller] Trying backend {path}.{name}")
-                mod = importlib.import_module(path)
-            except Exception as e:
-                if self.cfg.get("debug", False):
-                    print(f"[RDEDDistiller] Failed importing {path}: {e}")
-                sys.argv = old_argv
-                continue
-            finally:
-                sys.argv = old_argv
-
-            fn = getattr(mod, name, None)
-            if callable(fn):
-                if self.cfg.get("debug", False):
-                    try:
-                        import inspect
-                        file_path = inspect.getsourcefile(fn) or "unknown"
-                    except Exception:
-                        file_path = "unknown"
-                    print(f"[RDEDDistiller] USING backend {path}.{name} file={file_path}")
-                return self._wrap_backend(fn)
-            else:
-                if self.cfg.get("debug", False):
-                    print(f"[RDEDDistiller] {path}.{name} is not callable")
-
-        if self.cfg.get("debug", False):
-            print("[RDEDDistiller] No Python backend found.")
-        return None
+        return self._wrap_backend(distill_dataset)
 
 
         

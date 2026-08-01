@@ -23,12 +23,12 @@ def parse_args():
 def main():
     args = parse_args()
 
-    rded_root = Path(args.rded_root).resolve() if args.rded_root else Path(__file__).resolve().parent.parent
-    for extra in (rded_root, rded_root / "RDED"):
-        if extra.exists():
-            ep = extra.as_posix()
-            if ep not in sys.path:
-                sys.path.insert(0, ep)
+    project_root = Path(args.rded_root).resolve() if args.rded_root else Path(__file__).resolve().parent.parent
+    project_path = str(project_root)
+    if project_path not in sys.path:
+        sys.path.insert(0, project_path)
+
+    from cl_utils.replay_synthesis import distill_dataset
 
     x = torch.load(args.inputs, map_location="cpu")
     y = torch.load(args.labels, map_location="cpu")
@@ -48,22 +48,6 @@ def main():
     torch.cuda.manual_seed_all(seed)
 
     device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
-
-    old_argv = sys.argv
-    sys.argv = [old_argv[0]]
-    try:
-        try:
-            from RDED.synthesize.api import distill_dataset
-            if debug:
-                import inspect
-                print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
-        except Exception:
-            from synthesize.api import distill_dataset
-            if debug:
-                import inspect
-                print("[RDED-bridge] distill_dataset signature:", inspect.signature(distill_dataset))
-    finally:
-        sys.argv = old_argv
 
     if debug:
         x_cpu = x.detach().cpu()
@@ -121,24 +105,19 @@ def main():
         if key in cfg:
             extra_kwargs[key] = cfg[key]
 
-    old_argv = sys.argv
-    sys.argv = [old_argv[0]]
-    try:
-            result = distill_dataset(
-                x,
-                y,
-                per_class=int(args.per_class),
-                device=str(device),
-                **extra_kwargs,
-            )
+    result = distill_dataset(
+        x,
+        y,
+        per_class=int(args.per_class),
+        device=str(device),
+        **extra_kwargs,
+    )
 
-            soft_s = None
-            if isinstance(result, (tuple, list)) and len(result) == 3:
-                x_s, y_s, soft_s = result
-            else:
-                x_s, y_s = result
-    finally:
-        sys.argv = old_argv
+    soft_s = None
+    if isinstance(result, (tuple, list)) and len(result) == 3:
+        x_s, y_s, soft_s = result
+    else:
+        x_s, y_s = result
 
     if debug:
         xs_cpu = x_s.detach().cpu()

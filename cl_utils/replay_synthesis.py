@@ -1,97 +1,553 @@
 from __future__ import annotations
 
 from argparse import Namespace
+import os
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
-from typing import Any, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
-from PIL import Image
-from torchvision import transforms
-
-from .utils import load_model
 import torch.nn.functional as F
-
+from PIL import Image
 from tqdm import tqdm
 from torchvision import transforms
-from .utils import MultiRandomCrop, normalize, denormalize, selector, mix_images
-from validation.utils import ImageFolder
-import numpy as np
-from PIL import Image
-import os
+from torchvision import models as torchvision_models
+from torchvision.datasets import ImageFolder as TorchvisionImageFolder
 
-def save_images(args, images, class_id):
-    for id in range(images.shape[0]):
-        dir_path = "{}/{:05d}".format(args.syn_data_path, class_id)
-        place_to_store = dir_path + "/class{:05d}_id{:05d}.jpg".format(class_id, id)
-        os.makedirs(dir_path, exist_ok=True)
-        image_np = images[id].data.cpu().numpy().transpose((1, 2, 0))
-        pil_image = Image.fromarray((image_np * 255).astype(np.uint8))
-        pil_image.save(place_to_store)
 
-def init_images_cuda(args, model, device: torch.device):
-    trainset = ImageFolder(
-        classes=args.classes,
-        ipc=args.mipc,
-        shuffle=True,
-        root=args.train_dir,
+class FixedClassImageFolder(TorchvisionImageFolder):
+    """Read an exact number of images from explicitly numbered class folders."""
+
+    def __init__(
+        self,
+        class_ids: Sequence[int],
+        images_per_class: int,
+        *,
+        keep_in_memory: bool = False,
+        randomize_files: bool = False,
+        **dataset_options: Any,
+    ) -> None:
+        super().__init__(**dataset_options)
+        self.keep_in_memory = keep_in_memory
+        self.image_paths = []
+        self.targets = []
+        self.samples = []
+
+        for local_label, class_id in enumerate(class_ids):
+            class_directory = Path(self.root) / f"{int(class_id):05d}"
+            filenames = os.listdir(class_directory)
+            if randomize_files:
+                random.shuffle(filenames)
+            for filename in filenames[:images_per_class]:
+                image_path = str(class_directory / filename)
+                self.image_paths.append(image_path)
+                self.targets.append(local_label)
+                if self.keep_in_memory:
+                    self.samples.append(self.loader(image_path))
+
+    def __getitem__(self, index: int):
+        image = self.samples[index] if self.keep_in_memory else self.loader(self.image_paths[index])
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, self.targets[index]
+
+    def __len__(self) -> int:
+        return len(self.targets)
+
+
+class MultiRandomCrop(nn.Module):
+    def __init__(self, num_crop: int = 5, size: int = 224, factor: int = 2) -> None:
+        super().__init__()
+        self.num_crop = num_crop
+        self.size = size
+        self.factor = factor
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        cropper = transforms.RandomResizedCrop(
+            self.size // self.factor,
+            ratio=(1, 1),
+            antialias=True,
+        )
+        return torch.stack([cropper(image) for _ in range(self.num_crop)], dim=0)
+
+
+NORMALIZE_IMAGENET = transforms.Normalize(
+    mean=[0.485, 0.456, 0.406],
+    std=[0.229, 0.224, 0.225],
+)
+DENORMALIZE_IMAGENET = transforms.Compose(
+    [
+        transforms.Normalize(
+            mean=[0.0, 0.0, 0.0],
+            std=[1 / 0.229, 1 / 0.224, 1 / 0.225],
+        ),
+        transforms.Normalize(
+            mean=[-0.485, -0.456, -0.406],
+            std=[1.0, 1.0, 1.0],
+        ),
+    ]
+)
+
+
+def _model_device(
+    requested_device: Optional[torch.device],
+    tensor: Optional[torch.Tensor] = None,
+    model: Optional[nn.Module] = None,
+) -> torch.device:
+    if requested_device is not None:
+        return torch.device(requested_device)
+    if tensor is not None:
+        return tensor.device
+    if model is not None:
+        first_parameter = next(model.parameters(), None)
+        if first_parameter is not None:
+            return first_parameter.device
+    return torch.device("cpu")
+
+
+def _fit_teacher_input(model: nn.Module, images: torch.Tensor, output_size: int) -> torch.Tensor:
+    base_model = model.module if hasattr(model, "module") else model
+    if hasattr(base_model, "patch_embed") and hasattr(base_model.patch_embed, "img_size"):
+        teacher_size = int(base_model.patch_embed.img_size[0])
+        if images.shape[-2:] != (teacher_size, teacher_size):
+            return F.interpolate(
+                images,
+                size=(teacher_size, teacher_size),
+                mode="bilinear",
+                align_corners=False,
+            )
+        return images
+    return _pad_to_size(images, output_size)
+
+
+def _pad_to_size(
+    images: torch.Tensor,
+    target_height: int,
+    target_width: Optional[int] = None,
+) -> torch.Tensor:
+    target_width = target_height if target_width is None else target_width
+    vertical_padding = target_height - images.size(2)
+    horizontal_padding = target_width - images.size(3)
+    top_padding = vertical_padding // 2
+    bottom_padding = vertical_padding - top_padding
+    left_padding = horizontal_padding // 2
+    right_padding = horizontal_padding - left_padding
+    return F.pad(images, (left_padding, right_padding, top_padding, bottom_padding))
+
+
+def _batched_forward(
+    model: nn.Module,
+    images: torch.Tensor,
+    batch_size: int,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    execution_device = _model_device(device, images, model)
+    predictions = []
+    model.eval()
+    with torch.no_grad():
+        for start_index in range(0, images.size(0), batch_size):
+            image_batch = images[start_index : start_index + batch_size].to(
+                execution_device,
+                non_blocking=True,
+            )
+            predictions.append(model(image_batch))
+    return torch.cat(predictions, dim=0)
+
+
+def _per_sample_cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    probabilities = F.softmax(logits, dim=1)
+    return -torch.log(probabilities.gather(1, labels.view(-1, 1)))[:, 0]
+
+
+def selector(
+    selection_count: int,
+    model: nn.Module,
+    crop_batches: torch.Tensor,
+    labels: torch.Tensor,
+    input_size: int,
+    m: int = 5,
+    device: Optional[torch.device] = None,
+    batch_size: Optional[int] = None,
+) -> torch.Tensor:
+    with torch.no_grad():
+        execution_device = _model_device(device, crop_batches, model)
+        crop_batches = crop_batches.to(execution_device, non_blocking=True)
+        if crop_batches.dim() != 5:
+            raise ValueError(
+                "selector expects images [mipc, m, 3, H, W], "
+                f"got {tuple(crop_batches.shape)}"
+            )
+
+        original_shape = crop_batches.shape
+        flattened_crops = crop_batches.permute(1, 0, 2, 3, 4).reshape(
+            original_shape[0] * original_shape[1],
+            original_shape[2],
+            original_shape[3],
+            original_shape[4],
+        )
+        repeated_labels = labels.repeat(m).to(execution_device, non_blocking=True)
+        effective_batch_size = batch_size or original_shape[0]
+        predictions = _batched_forward(
+            model,
+            _fit_teacher_input(model, flattened_crops, input_size),
+            effective_batch_size,
+            device=execution_device,
+        )
+        crop_losses = _per_sample_cross_entropy(predictions, repeated_labels).reshape(
+            m,
+            original_shape[0],
+        )
+        best_crop_indices = torch.argmin(crop_losses, dim=0)
+        best_losses = crop_losses[best_crop_indices, torch.arange(original_shape[0])]
+        reshaped_crops = flattened_crops.reshape(
+            m,
+            original_shape[0],
+            flattened_crops.shape[1],
+            flattened_crops.shape[2],
+            flattened_crops.shape[3],
+        )
+        best_crops = reshaped_crops[best_crop_indices, torch.arange(original_shape[0])]
+
+    selected_indices = torch.argsort(best_losses)[:selection_count]
+    if execution_device.type == "cuda":
+        torch.cuda.empty_cache()
+    return best_crops[selected_indices].detach()
+
+
+def mix_images(
+    selected_patches: torch.Tensor,
+    output_size: int,
+    grid_factor: int,
+    image_count: int,
+) -> torch.Tensor:
+    base_patch_size = output_size // grid_factor
+    remainder = output_size % grid_factor
+    mixed_images = torch.zeros(
+        (image_count, selected_patches.shape[1], output_size, output_size),
+        requires_grad=False,
+        dtype=selected_patches.dtype,
+        device=selected_patches.device,
+    )
+    patch_index = 0
+    top = 0
+    for row_index in range(grid_factor):
+        patch_height = base_patch_size + (1 if row_index < remainder else 0)
+        left = 0
+        for column_index in range(grid_factor):
+            patch_width = base_patch_size + (1 if column_index < remainder else 0)
+            resized_patches = F.interpolate(
+                selected_patches[patch_index * image_count : (patch_index + 1) * image_count],
+                size=(patch_height, patch_width),
+            )
+            mixed_images[
+                :image_count,
+                :,
+                top : top + patch_height,
+                left : left + patch_width,
+            ] = resized_patches
+            left += patch_width
+            patch_index += 1
+        top += patch_height
+    return mixed_images
+
+
+class ShufflePatches(nn.Module):
+    def __init__(self, factor: int) -> None:
+        super().__init__()
+        self.factor = factor
+
+    @staticmethod
+    def _shuffle_axis(image: torch.Tensor, factor: int) -> torch.Tensor:
+        _, width = image.shape[1:]
+        patch_width = width // factor
+        patches = []
+        for patch_index in range(factor):
+            start = patch_index * patch_width
+            stop = start + patch_width if patch_index != factor - 1 else None
+            patches.append(image[..., start:stop])
+        random.shuffle(patches)
+        return torch.cat(patches, dim=-1)
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        shuffled = self._shuffle_axis(image, self.factor)
+        shuffled = shuffled.permute(0, 2, 1)
+        shuffled = self._shuffle_axis(shuffled, self.factor)
+        return shuffled.permute(0, 2, 1)
+
+
+class ConvNet(nn.Module):
+    def __init__(
+        self,
+        num_classes: int,
+        net_norm: str = "batch",
+        net_depth: int = 3,
+        net_width: int = 128,
+        channel: int = 3,
+        net_act: str = "relu",
+        net_pooling: str = "avgpooling",
+        im_size: Tuple[int, int] = (32, 32),
+    ) -> None:
+        super().__init__()
+        activations = {
+            "sigmoid": nn.Sigmoid(),
+            "relu": nn.ReLU(),
+            "leakyrelu": nn.LeakyReLU(negative_slope=0.01),
+        }
+        pooling_layers = {
+            "maxpooling": nn.MaxPool2d(kernel_size=2, stride=2),
+            "avgpooling": nn.AvgPool2d(kernel_size=2, stride=2),
+            "none": None,
+        }
+        if net_act not in activations:
+            raise ValueError(f"Unknown activation: {net_act}")
+        if net_pooling not in pooling_layers:
+            raise ValueError(f"Unknown pooling mode: {net_pooling}")
+
+        self.depth = net_depth
+        self.net_norm = net_norm
+        self.net_pooling = net_pooling
+        self.activation = activations[net_act]
+        self.pooling = pooling_layers[net_pooling]
+        self.layers, feature_shape = self._make_layers(
+            channel,
+            net_width,
+            net_depth,
+            net_norm,
+            net_pooling,
+            im_size,
+        )
+        feature_count = feature_shape[0] * feature_shape[1] * feature_shape[2]
+        self.classifier = nn.Linear(feature_count, num_classes)
+
+    @staticmethod
+    def _normalization_layer(net_norm: str, feature_shape: Sequence[int]):
+        if net_norm == "batch":
+            return nn.BatchNorm2d(feature_shape[0], affine=True)
+        if net_norm == "layer":
+            return nn.LayerNorm(feature_shape, elementwise_affine=True)
+        if net_norm == "instance":
+            return nn.GroupNorm(feature_shape[0], feature_shape[0], affine=True)
+        if net_norm == "group":
+            return nn.GroupNorm(4, feature_shape[0], affine=True)
+        if net_norm == "none":
+            return None
+        raise ValueError(f"Unknown normalization: {net_norm}")
+
+    def _make_layers(
+        self,
+        input_channels: int,
+        width: int,
+        depth: int,
+        normalization: str,
+        pooling: str,
+        image_size: Tuple[int, int],
+    ):
+        if image_size[0] == 28:
+            image_size = (32, 32)
+        feature_shape = [input_channels, image_size[0], image_size[1]]
+        layers = {"conv": [], "norm": [], "act": [], "pool": []}
+        current_channels = input_channels
+        for layer_index in range(depth):
+            layers["conv"].append(
+                nn.Conv2d(
+                    current_channels,
+                    width,
+                    kernel_size=3,
+                    padding=3 if input_channels == 1 and layer_index == 0 else 1,
+                )
+            )
+            feature_shape[0] = width
+            if normalization != "none":
+                layers["norm"].append(self._normalization_layer(normalization, feature_shape))
+            layers["act"].append(self.activation)
+            current_channels = width
+            if pooling != "none":
+                layers["pool"].append(self.pooling)
+                feature_shape[1] //= 2
+                feature_shape[2] //= 2
+        return nn.ModuleDict({name: nn.ModuleList(items) for name, items in layers.items()}), feature_shape
+
+    def forward(self, images: torch.Tensor, return_features: bool = False):
+        features = images
+        for layer_index in range(self.depth):
+            features = self.layers["conv"][layer_index](features)
+            if self.layers["norm"]:
+                features = self.layers["norm"][layer_index](features)
+            features = self.layers["act"][layer_index](features)
+            if self.layers["pool"]:
+                features = self.layers["pool"][layer_index](features)
+        flattened_features = features.reshape(features.shape[0], -1)
+        logits = self.classifier(flattened_features)
+        return (logits, flattened_features) if return_features else logits
+
+
+def load_model(
+    model_name: str = "resnet18",
+    dataset: str = "cifar10",
+    pretrained: bool = True,
+    classes: Optional[Sequence[int]] = None,
+) -> nn.Module:
+    class_ids = list(classes or [])
+    factory_name = {
+        "efficientNet-b0": "efficientnet_b0",
+    }.get(model_name, model_name)
+
+    def apply_cifar_stem(model: nn.Module) -> nn.Module:
+        if hasattr(model, "conv1"):
+            model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        if hasattr(model, "maxpool"):
+            model.maxpool = nn.Identity()
+        return model
+
+    if "conv" in model_name:
+        image_size = 32 if dataset in {"cifar10", "cifar100"} else 64 if dataset == "tinyimagenet" else 128 if dataset in {"imagenet-nette", "imagenet-woof", "imagenet-100"} else 224
+        model = ConvNet(
+            num_classes=len(class_ids),
+            net_norm="batch",
+            net_act="relu",
+            net_pooling="avgpooling",
+            net_depth=int(model_name[-1]),
+            net_width=128,
+            channel=3,
+            im_size=(image_size, image_size),
+        )
+    elif model_name == "resnet18_modified":
+        model = apply_cifar_stem(torchvision_models.resnet18(weights=None))
+    elif model_name == "resnet101_modified":
+        model = apply_cifar_stem(torchvision_models.resnet101(weights=None))
+    elif model_name in {"vit_base_patch16_224", "vit_b16_224"}:
+        import timm
+
+        model = timm.create_model(
+            "vit_base_patch16_224",
+            pretrained=False,
+            num_classes=len(class_ids),
+        )
+    else:
+        model = torchvision_models.__dict__[factory_name](weights=None)
+        if dataset in {"cifar10", "cifar100"} and model_name.startswith("resnet"):
+            model = apply_cifar_stem(model)
+
+    try:
+        parameter_names = [name for name, _ in model.named_parameters()]
+        for parameter_name, parameter in model.named_parameters():
+            if parameter_name in parameter_names[-2:]:
+                parameter.data = parameter[class_ids]
+    except Exception:
+        print("ERROR in changing the number of classes.")
+
+    if not pretrained:
+        return model
+
+    checkpoint_datasets = {
+        "imagenet-100",
+        "imagenet-10",
+        "imagenet-nette",
+        "imagenet-woof",
+        "tinyimagenet",
+        "cifar10",
+        "cifar100",
+        "imagenet-r",
+    }
+    if dataset in checkpoint_datasets:
+        checkpoint_candidates = [
+            f"./data/pretrain_models/{dataset}_{model_name}.pth",
+            f"./teacher_checkpoints/{dataset}_{model_name}.pth",
+            f"./teachers_convnet/{dataset}_{model_name}.pth",
+        ]
+        checkpoint_path = next((path for path in checkpoint_candidates if os.path.exists(path)), None)
+        if checkpoint_path is None:
+            raise FileNotFoundError(
+                f"No teacher checkpoint found for {dataset}/{model_name}. "
+                f"Looked in: {checkpoint_candidates}"
+            )
+        print(f"[RDED-SYNTHESIS] loading checkpoint: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if isinstance(checkpoint, dict):
+            checkpoint = checkpoint.get("model", checkpoint.get("model_state", checkpoint))
+        model.load_state_dict(checkpoint)
+    elif dataset in {"imagenet-1k", "imagenet1k"}:
+        weights_enum = torchvision_models.get_model_weights(factory_name)
+        model = torchvision_models.get_model(factory_name, weights=weights_enum.DEFAULT)
+    return model
+
+def _save_synthetic_images(options: Namespace, images: torch.Tensor, local_label: int) -> None:
+    class_directory = Path(options.syn_data_path) / f"{local_label:05d}"
+    class_directory.mkdir(parents=True, exist_ok=True)
+    for image_index, image in enumerate(images):
+        output_path = class_directory / f"class{local_label:05d}_id{image_index:05d}.jpg"
+        image_array = image.detach().cpu().numpy().transpose((1, 2, 0))
+        Image.fromarray((image_array * 255).astype(np.uint8)).save(output_path)
+
+
+def _synthesize_images(options: Namespace, teacher: nn.Module, device: torch.device) -> None:
+    candidate_dataset = FixedClassImageFolder(
+        class_ids=options.classes,
+        images_per_class=options.mipc,
+        randomize_files=True,
+        root=options.train_dir,
         transform=None,
     )
-    trainset.transform = transforms.Compose([
+    candidate_dataset.transform = transforms.Compose([
         transforms.ToTensor(),
-        MultiRandomCrop(num_crop=args.num_crop, size=args.input_size, factor=args.factor),
-        normalize,
+        MultiRandomCrop(
+            num_crop=options.num_crop,
+            size=options.input_size,
+            factor=options.factor,
+        ),
+        NORMALIZE_IMAGENET,
     ])
 
-    train_loader = torch.utils.data.DataLoader(
-        trainset,
-        batch_size=args.mipc,
+    candidate_loader = torch.utils.data.DataLoader(
+        candidate_dataset,
+        batch_size=options.mipc,
         shuffle=False,
-        num_workers=args.workers,
+        num_workers=options.workers,
         pin_memory=True,
     )
 
-    for c, (images, labels) in enumerate(tqdm(train_loader)):
-        num_select = args.ipc * args.factor**2
+    for local_label, (candidate_crops, candidate_labels) in enumerate(tqdm(candidate_loader)):
+        selection_count = options.ipc * options.factor**2
 
-        if bool(getattr(args, "interaction_energy", False)) and float(getattr(args, "interaction_lambda", 0.0)) > 0:
-            images = selector_with_interaction(
-                num_select,
-                model,
-                images,
-                labels,
-                args.input_size,
-                m=args.num_crop,
+        if bool(getattr(options, "interaction_energy", False)) and float(getattr(options, "interaction_lambda", 0.0)) > 0:
+            selected_patches = selector_with_interaction(
+                selection_count,
+                teacher,
+                candidate_crops,
+                candidate_labels,
+                options.input_size,
+                m=options.num_crop,
                 device=device,
-                factor=args.factor,
-                interaction_lambda=float(getattr(args, "interaction_lambda", 0.005)),
-                pool_mult=float(getattr(args, "interaction_pool_mult", 2.0)),
-                temp=float(getattr(args, "interaction_temp", 2.0)),
-                steps=int(getattr(args, "interaction_steps", 5)),
+                factor=options.factor,
+                interaction_lambda=float(getattr(options, "interaction_lambda", 0.005)),
+                pool_mult=float(getattr(options, "interaction_pool_mult", 2.0)),
+                temp=float(getattr(options, "interaction_temp", 2.0)),
+                steps=int(getattr(options, "interaction_steps", 5)),
             )
         else:
-            images = selector(
-                num_select,
-                model,
-                images,
-                labels,
-                args.input_size,
-                m=args.num_crop,
+            selected_patches = selector(
+                selection_count,
+                teacher,
+                candidate_crops,
+                candidate_labels,
+                options.input_size,
+                m=options.num_crop,
                 device=device,
             )
-        images = mix_images(images, args.input_size, args.factor, args.ipc)
-        save_images(args, denormalize(images), c)
-
-
-class CpuLogitsWrapper(nn.Module):
-    def __init__(self, model: nn.Module):
-        super().__init__()
-        self.model = model
-
-    def forward(self, x):
-        out = self.model(x)
-        return out.detach().cpu()
+        synthetic_images = mix_images(
+            selected_patches,
+            options.input_size,
+            options.factor,
+            options.ipc,
+        )
+        _save_synthetic_images(
+            options,
+            DENORMALIZE_IMAGENET(synthetic_images),
+            local_label,
+        )
 
 
 class SliceLogitsWrapper(nn.Module):
@@ -414,7 +870,7 @@ def select_raw_images_by_rded_score(
 
     crop_transform = transforms.Compose([
         MultiRandomCrop(num_crop=num_crop, size=input_size, factor=factor),
-        normalize,
+        NORMALIZE_IMAGENET,
     ])
 
     g = torch.Generator().manual_seed(int(seed))
@@ -613,12 +1069,6 @@ def distill_dataset(
         for p in teacher.parameters():
             p.requires_grad = False
 
-    from .main import init_images
-    try:
-        from RDED.validation.utils import ImageFolder as RDEDImageFolder
-    except Exception:
-        from validation.utils import ImageFolder as RDEDImageFolder
-
     def _to_uint8(img: torch.Tensor) -> torch.Tensor:
         if img.dim() != 3:
             raise ValueError("Expected image tensor [C,H,W].")
@@ -715,16 +1165,15 @@ def distill_dataset(
             interaction_temp=float(kwargs.get("interaction_temp", 2.0)),
             interaction_steps=int(kwargs.get("interaction_steps", 5)),
         )
-        teacher_use_cpu = CpuLogitsWrapper(teacher_use)
         with torch.no_grad():
-            init_images_cuda(args, model=teacher_use, device=torch.device("cuda"))
+            _synthesize_images(args, teacher=teacher_use, device=torch.device("cuda"))
 
         syn_classes = list(range(len(cls_list)))
-        syn_ds = RDEDImageFolder(
-            classes=syn_classes,
-            ipc=per_class,
-            mem=True,
-            shuffle=False,
+        syn_ds = FixedClassImageFolder(
+            class_ids=syn_classes,
+            images_per_class=per_class,
+            keep_in_memory=True,
+            randomize_files=False,
             root=str(syn_dir),
             transform=transforms.ToTensor(),
         )
