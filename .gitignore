@@ -25,3 +25,5 @@ hf_cache/
 hf_cache/
 *.log
 benchmark_results/*.out
+venv/
+venv_old/

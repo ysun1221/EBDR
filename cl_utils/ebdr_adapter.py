@@ -1,23 +1,23 @@
-# RDED_CL/cl_utils/rded-adapter.py
+# EBDR_CL/cl_utils/ebdr_adapter.py
 from __future__ import annotations
 from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader, TensorDataset, IterableDataset
 
-class RDEDDistiller:
-    # cfg: dict of rded hyperparameters
-    # backend: optional python callable implementing the rded entry point
+class EBDRDistiller:
+    # cfg: dict of ebdr hyperparameters
+    # backend: optional python callable implementing the ebdr entry point
     # gather: optional override for the batch size when loading original dataset into memory
-    # rded root: optional absolute path to rded repo
-    # main py rel: relative path to main.py inside rded root
+    # ebdr root: optional absolute path to ebdr repo
+    # main py rel: relative path to main.py inside ebdr root
     def __init__(self, cfg: Dict[str, Any], backend: Optional[Callable] = None,
-                 gather_bs: Optional[int] = None, rded_root: Optional[str]=None, main_py_rel: str="main.py"):
+                 gather_bs: Optional[int] = None, ebdr_root: Optional[str]=None, main_py_rel: str="main.py"):
         self.cfg = dict(cfg or {})
         if gather_bs is not None:
             self.cfg["gather_bs"] = gather_bs
         # Kept in the constructor for command-line compatibility. Synthesis is
         # internal now, so no repository path or sys.path mutation is needed.
-        self.rded_root = rded_root
+        self.ebdr_root = ebdr_root
         self.backend = backend or self._resolve_backend()
 
     # distill dataset into small class balanced tensordataset
@@ -29,12 +29,12 @@ class RDEDDistiller:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if teacher_model is not None:
             self.cfg["teacher_model"] = teacher_model
-        print(f"[RDED-ADAPTER] distill entry per_class={per_class} device={device}")
+        print(f"[EBDR-ADAPTER] distill entry per_class={per_class} device={device}")
         x, y = self._gather(dataset, device)
-        print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
+        print(f"[EBDR-ADAPTER] gathered x={tuple(x.shape)} y={tuple(y.shape)}")
 
         if bool(self.cfg.get("debug", False)):
-            print(f"[RDED-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")
+            print(f"[EBDR-ADAPTER] gathered x={tuple(x.shape)} y_counts={(y.bincount() if y.numel()>0 else {})}")
 
         if bool(self.cfg.get("identity", False)) or self.cfg.get("mode", "") == "identity":
             x_s, y_s = self._identity_distill(x, y, per_class, device)
@@ -47,7 +47,7 @@ class RDEDDistiller:
                     x_mean = float(x.mean())
                 except Exception:
                     x_min = x_max = x_mean = None
-                print(f"[RDED-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
+                print(f"[EBDR-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
             with torch.enable_grad():
                 x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
             if bool(self.cfg.get("debug", False)):
@@ -62,7 +62,7 @@ class RDEDDistiller:
                     counts = {int(u): int(c) for u, c in zip(uniq, cnt)}
                 else:
                     counts = "soft" if torch.is_tensor(y_s) and y_s.dim() == 2 else "unknown"
-                print(f"[RDED-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
+                print(f"[EBDR-ADAPTER] backend exit x_s_req={x_s.requires_grad} x_s_stats(min={xs_min}, max={xs_max}, mean={xs_mean}) device={x_s.device} dtype={x_s.dtype} shape={tuple(x_s.shape)} y_counts={counts}")
         else:
             raise RuntimeError(
                 "The internal replay synthesis backend could not be loaded."
@@ -73,7 +73,7 @@ class RDEDDistiller:
                 counts = [(int(c), int((y_s == c).sum())) for c in torch.unique(y_s)]
             else:
                 counts = "soft" if torch.is_tensor(y_s) and y_s.dim() == 2 else "unknown"
-            print("[RDED-ADAPTER] out: x_s.shape={}, per-class counts={}".format(getattr(x_s, "shape", None), counts))
+            print("[EBDR-ADAPTER] out: x_s.shape={}, per-class counts={}".format(getattr(x_s, "shape", None), counts))
 
         x_out = x_s.detach().cpu().contiguous()
         y_out = y_s.detach().cpu().contiguous()
@@ -156,7 +156,7 @@ class RDEDDistiller:
     def _identity_distill(self, x: torch.Tensor, y: torch.Tensor, per_class: int,
                            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Debug/ablation path: skip any RDED backend and just subsample real images
+        Debug/ablation path: skip any EBDR backend and just subsample real images
         to hit the per-class target. This should behave like a plain ER-style buffer
         refill and is useful to isolate adapter/loader bugs.
         """
@@ -188,7 +188,7 @@ class RDEDDistiller:
         
     def _wrap_backend(self, fn: Callable) -> Callable:
         def call(x, y, per_class, cfg, device):
-            print("[RDED-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
+            print("[EBDR-ADAPTER] grad_enabled_at_backend_entry =", torch.is_grad_enabled())
             extra = {}
             for k in (
                 "interaction_energy",

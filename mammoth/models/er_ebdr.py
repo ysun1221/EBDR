@@ -13,14 +13,14 @@ from .er import Er
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
 from utils.augmentations import apply_transform
-from cl_utils.rded_adapter import RDEDDistiller
+from cl_utils.ebdr_adapter import EBDRDistiller
 from cl_utils.replay_synthesis import ShufflePatches
 
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
-_TINYIMG_RDED_TO_MAMMOTH = [
+_TINYIMG_EBDR_TO_MAMMOTH = [
     32, 139, 171, 142, 187, 2, 68, 195, 193, 131, 127, 28, 98, 44, 35, 145, 191,
     47, 168, 126, 125, 118, 0, 192, 109, 198, 92, 53, 179, 122, 151, 85, 56, 15,
     196, 22, 152, 46, 63, 27, 181, 21, 45, 9, 58, 135, 188, 149, 41, 137, 73, 42,
@@ -34,11 +34,11 @@ _TINYIMG_RDED_TO_MAMMOTH = [
     50, 132, 5, 134, 69, 39, 40, 24, 3, 34, 61, 124, 72, 184, 64, 80, 117, 190,
     108, 29, 199, 115, 75, 183, 57
 ]
-_TINYIMG_MAMMOTH_TO_RDED = [0] * 200
-for _idx_rded, _idx_mammoth in enumerate(_TINYIMG_RDED_TO_MAMMOTH):
-    _TINYIMG_MAMMOTH_TO_RDED[_idx_mammoth] = _idx_rded
+_TINYIMG_MAMMOTH_TO_EBDR = [0] * 200
+for _idx_ebdr, _idx_mammoth in enumerate(_TINYIMG_EBDR_TO_MAMMOTH):
+    _TINYIMG_MAMMOTH_TO_EBDR[_idx_mammoth] = _idx_ebdr
 
-class _RDEDLogitBiasWrapper(nn.Module):
+class _EBDRLogitBiasWrapper(nn.Module):
     def __init__(self, model: nn.Module):
         super().__init__()
         self.model = model
@@ -64,7 +64,7 @@ class _RDEDLogitBiasWrapper(nn.Module):
 
 
 
-class _CurrentModelRDEDScorer(nn.Module):
+class _CurrentModelEBDRScorer(nn.Module):
 
     def __init__(self, model: nn.Module, dataset_mean=None, dataset_std=None, output_perm=None):
         super().__init__()
@@ -93,115 +93,115 @@ class _CurrentModelRDEDScorer(nn.Module):
         if isinstance(out, (tuple, list)):
             out = out[0]
 
-        # TinyImageNet: convert Mammoth logit order -> RDED logit order.
+        # TinyImageNet: convert Mammoth logit order -> EBDR logit order.
         if self.output_perm is not None and out.dim() == 2 and out.size(1) == self.output_perm.numel():
             out = out[:, self.output_perm.to(device=out.device)]
 
         return out
 
-class ErRDED(Er):
-    NAME = "er_rded"
+class ErEBDR(Er):
+    NAME = "er_ebdr"
 
     @staticmethod
     def get_parser(parser):
         parser = Er.get_parser(parser)
-        g = parser.add_argument_group("RDED")
-        g.add_argument("--rded_interaction_energy", type=int, default=0)
-        g.add_argument("--rded_interaction_lambda", type=float, default=0.05)
-        g.add_argument("--rded_interaction_pool_mult", type=float, default=2.0)
-        g.add_argument("--rded_interaction_temp", type=float, default=2.0)
-        g.add_argument("--rded_interaction_steps", type=int, default=5)
+        g = parser.add_argument_group("EBDR")
+        g.add_argument("--ebdr_interaction_energy", type=int, default=0)
+        g.add_argument("--ebdr_interaction_lambda", type=float, default=0.05)
+        g.add_argument("--ebdr_interaction_pool_mult", type=float, default=2.0)
+        g.add_argument("--ebdr_interaction_temp", type=float, default=2.0)
+        g.add_argument("--ebdr_interaction_steps", type=int, default=5)
         g.add_argument(
-            "--rded_target_mode",
+            "--ebdr_target_mode",
             type=str,
             default="composite",
             choices=["composite", "patch_avg"],
             help="composite = old target f(composite); patch_avg = official EBDR target mean_s f(patch_s).",
         )
-        g.add_argument("--rded_seen_ce_weight", type=float, default=0.0)
-        g.add_argument("--rded_current_seen_ce_weight", type=float, default=0.0)
-        g.add_argument("--rded_replay_seen_ce_weight", type=float, default=0.0)
-        g.add_argument("--rded_teacher_dataset", type=str, default="cifar100")
-        g.add_argument("--rded_paper_loss_weight", type=float, default=0.0)
-        g.add_argument("--rded_paper_loss_temp", type=float, default=2.0)
+        g.add_argument("--ebdr_seen_ce_weight", type=float, default=0.0)
+        g.add_argument("--ebdr_current_seen_ce_weight", type=float, default=0.0)
+        g.add_argument("--ebdr_replay_seen_ce_weight", type=float, default=0.0)
+        g.add_argument("--ebdr_teacher_dataset", type=str, default="cifar100")
+        g.add_argument("--ebdr_paper_loss_weight", type=float, default=0.0)
+        g.add_argument("--ebdr_paper_loss_temp", type=float, default=2.0)
 
-        g.add_argument("--rded_use_slow_learner", type=int, default=0)
-        g.add_argument("--rded_backbone_lr", type=float, default=1e-4)
-        g.add_argument("--rded_head_lr", type=float, default=None)
-        g.add_argument("--rded_adaptive_quota", type=int, default=0)
-        g.add_argument("--rded_protected_budget", type=int, default=0)
+        g.add_argument("--ebdr_use_slow_learner", type=int, default=0)
+        g.add_argument("--ebdr_backbone_lr", type=float, default=1e-4)
+        g.add_argument("--ebdr_head_lr", type=float, default=None)
+        g.add_argument("--ebdr_adaptive_quota", type=int, default=0)
+        g.add_argument("--ebdr_protected_budget", type=int, default=0)
         g.add_argument(
-            "--rded_store_raw_selected",
+            "--ebdr_store_raw_selected",
             type=int,
             default=0,
-            help="If 1, use RDED crop scoring to select samples, but store the original raw images.",
+            help="If 1, use EBDR crop scoring to select samples, but store the original raw images.",
         )
-        g.add_argument("--rded_gather_limit", type=int, default=None)
-        g.add_argument("--rded_root", type=str, required=True)
-        g.add_argument("--rded_bridge_rel", type=str, default="scripts/rded_bridge.py")
-        g.add_argument("--rded_per_class", type=int, default=10)
-        g.add_argument("--rded_iters", type=int, default=500)
-        g.add_argument("--rded_lr", type=float, default=0.1)
-        g.add_argument("--rded_augment", type=int, default=1)
-        g.add_argument("--rded_seed", type=int, default=1)
-        g.add_argument("--rded_gather_bs", type=int, default=256)
-        g.add_argument("--rded_gather_workers", type=int, default=0)
-        g.add_argument("--rded_factor", type=int, default=2, help="RDED mix grid factor (affects distillation + replay aug).")
-        g.add_argument("--rded_num_crop", type=int, default=5, help="RDED multi-crop count during distillation.")
-        g.add_argument("--rded_mipc", type=int, default=600, help="RDED candidates-per-class (mipc) during distillation.")
-        g.add_argument("--rded_input_size", type=int, default=32, help="Input size used by RDED (e.g., 32 for CIFAR).")
-        g.add_argument("--rded_max_scale_crops", type=float, default=1.0, help="Max scale for RDED replay RandomResizedCrop.")
-        g.add_argument("--rded_arch_name", type=str, default=None, help="(Legacy) Teacher arch for RDED distillation (e.g., resnet18_modified).")
+        g.add_argument("--ebdr_gather_limit", type=int, default=None)
+        g.add_argument("--ebdr_root", type=str, required=True)
+        g.add_argument("--ebdr_bridge_rel", type=str, default="scripts/ebdr_bridge.py")
+        g.add_argument("--ebdr_per_class", type=int, default=10)
+        g.add_argument("--ebdr_iters", type=int, default=500)
+        g.add_argument("--ebdr_lr", type=float, default=0.1)
+        g.add_argument("--ebdr_augment", type=int, default=1)
+        g.add_argument("--ebdr_seed", type=int, default=1)
+        g.add_argument("--ebdr_gather_bs", type=int, default=256)
+        g.add_argument("--ebdr_gather_workers", type=int, default=0)
+        g.add_argument("--ebdr_factor", type=int, default=2, help="EBDR mix grid factor (affects distillation + replay aug).")
+        g.add_argument("--ebdr_num_crop", type=int, default=5, help="EBDR multi-crop count during distillation.")
+        g.add_argument("--ebdr_mipc", type=int, default=600, help="EBDR candidates-per-class (mipc) during distillation.")
+        g.add_argument("--ebdr_input_size", type=int, default=32, help="Input size used by EBDR (e.g., 32 for CIFAR).")
+        g.add_argument("--ebdr_max_scale_crops", type=float, default=1.0, help="Max scale for EBDR replay RandomResizedCrop.")
+        g.add_argument("--ebdr_arch_name", type=str, default=None, help="(Legacy) Teacher arch for EBDR distillation (e.g., resnet18_modified).")
         g.add_argument("--teacher_ckpt", type=str, default=None)
-        g.add_argument("--rded_identity", action="store_true")
-        g.add_argument("--rded_debug", action="store_true")
+        g.add_argument("--ebdr_identity", action="store_true")
+        g.add_argument("--ebdr_debug", action="store_true")
 
-        g.add_argument("--rded_store_raw_replay", type=int, default=0, help="If 1, also store raw stream samples in the (unprotected) buffer.")
-        g.add_argument("--rded_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->RDED label mapping from teacher.")
+        g.add_argument("--ebdr_store_raw_replay", type=int, default=0, help="If 1, also store raw stream samples in the (unprotected) buffer.")
+        g.add_argument("--ebdr_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->EBDR label mapping from teacher.")
         g.add_argument(
-            "--rded_buffer_augment",
+            "--ebdr_buffer_augment",
             type=str,
             default="ricap_patchmix",
             choices=["none", "patchmix", "ricap", "ricap_patchmix", "soft_cutmix"],
         )
-        g.add_argument("--rded_replay_ce_weight", type=float, default=0.8)
-        g.add_argument("--rded_der_weight", type=float, default=0.3)
-        g.add_argument("--rded_ricap_beta", type=float, default=0.3)
-        g.add_argument("--rded_patchmix_beta", type=float, default=0.5)
-        g.add_argument("--rded_patchmix_grid", type=int, default=2)
-        g.add_argument("--rded_patchmix_prob", type=float, default=0.5)
-        g.add_argument("--rded_balance_steps", type=int, default=0)
-        g.add_argument("--rded_balance_lr_scale", type=float, default=0.1)
-        g.add_argument("--rded_xder_gamma", type=float, default=0.85)
-        g.add_argument("--rded_future_constraint", type=int, default=1)
-        g.add_argument("--rded_past_constraint", type=int, default=0)
-        g.add_argument("--rded_constr_eta", type=float, default=0.1)
-        g.add_argument("--rded_constr_margin", type=float, default=0.3)
+        g.add_argument("--ebdr_replay_ce_weight", type=float, default=0.8)
+        g.add_argument("--ebdr_der_weight", type=float, default=0.3)
+        g.add_argument("--ebdr_ricap_beta", type=float, default=0.3)
+        g.add_argument("--ebdr_patchmix_beta", type=float, default=0.5)
+        g.add_argument("--ebdr_patchmix_grid", type=int, default=2)
+        g.add_argument("--ebdr_patchmix_prob", type=float, default=0.5)
+        g.add_argument("--ebdr_balance_steps", type=int, default=0)
+        g.add_argument("--ebdr_balance_lr_scale", type=float, default=0.1)
+        g.add_argument("--ebdr_xder_gamma", type=float, default=0.85)
+        g.add_argument("--ebdr_future_constraint", type=int, default=1)
+        g.add_argument("--ebdr_past_constraint", type=int, default=0)
+        g.add_argument("--ebdr_constr_eta", type=float, default=0.1)
+        g.add_argument("--ebdr_constr_margin", type=float, default=0.3)
 
         # CIFAR-10 raw-selected route only: optional LODE-DER++ training.
-        # These names are RDED-prefixed to avoid colliding with arguments of
+        # These names are EBDR-prefixed to avoid colliding with arguments of
         # standalone DER++/LODE model implementations in Mammoth.
         g.add_argument(
-            "--rded_c10_use_lode_derpp",
+            "--ebdr_c10_use_lode_derpp",
             type=int,
             default=0,
             help=(
                 "Enable LODE-DER++ losses only for seq-CIFAR10 with "
-                "rded_store_raw_selected=1 and rded_store_raw_replay=0."
+                "ebdr_store_raw_selected=1 and ebdr_store_raw_replay=0."
             ),
         )
-        g.add_argument("--rded_c10_lode_alpha", type=float, default=0.2)
-        g.add_argument("--rded_c10_lode_beta", type=float, default=0.5)
-        g.add_argument("--rded_c10_lode_rho", type=float, default=0.05)
-        g.add_argument("--rded_c10_lode_c", type=float, default=1.0)
+        g.add_argument("--ebdr_c10_lode_alpha", type=float, default=0.2)
+        g.add_argument("--ebdr_c10_lode_beta", type=float, default=0.5)
+        g.add_argument("--ebdr_c10_lode_rho", type=float, default=0.05)
+        g.add_argument("--ebdr_c10_lode_c", type=float, default=1.0)
         return parser
 
     def __init__(self, backbone, loss, args, transform, dataset=None):
         super().__init__(backbone, loss, args, transform, dataset=dataset)
         assert isinstance(self.buffer, Buffer)
 
-        if not isinstance(self.net, _RDEDLogitBiasWrapper):
-            self.net = _RDEDLogitBiasWrapper(self.net).to(getattr(self, "device", "cpu"))
+        if not isinstance(self.net, _EBDRLogitBiasWrapper):
+            self.net = _EBDRLogitBiasWrapper(self.net).to(getattr(self, "device", "cpu"))
 
         if not isinstance(self.buffer, ProtectedBuffer):
             strategy = getattr(self.args, "sample_selection_strategy", "reservoir")
@@ -217,64 +217,64 @@ class ErRDED(Er):
                 sample_selection_strategy=strategy,
                 **extra,
             )
-        self._rded_target_mode = str(getattr(args, "rded_target_mode", "composite"))
+        self._ebdr_target_mode = str(getattr(args, "ebdr_target_mode", "composite"))
 
-        legacy_seen = float(getattr(args, "rded_seen_ce_weight", 0.0))
-        self._current_seen_ce_weight = float(getattr(args, "rded_current_seen_ce_weight", legacy_seen))
-        self._replay_seen_ce_weight = float(getattr(args, "rded_replay_seen_ce_weight", legacy_seen))
+        legacy_seen = float(getattr(args, "ebdr_seen_ce_weight", 0.0))
+        self._current_seen_ce_weight = float(getattr(args, "ebdr_current_seen_ce_weight", legacy_seen))
+        self._replay_seen_ce_weight = float(getattr(args, "ebdr_replay_seen_ce_weight", legacy_seen))
 
-        self._paper_loss_weight = float(getattr(args, "rded_paper_loss_weight", 0.0))
-        self._paper_loss_temp = float(getattr(args, "rded_paper_loss_temp", 2.0))
+        self._paper_loss_weight = float(getattr(args, "ebdr_paper_loss_weight", 0.0))
+        self._paper_loss_temp = float(getattr(args, "ebdr_paper_loss_temp", 2.0))
         
-        self._rded_adaptive_quota = bool(int(getattr(args, "rded_adaptive_quota", 0)))
-        self._rded_protected_budget = int(getattr(args, "rded_protected_budget", 0))
-        self._rded_store_raw_selected = bool(int(getattr(args, "rded_store_raw_selected", 0)))
+        self._ebdr_adaptive_quota = bool(int(getattr(args, "ebdr_adaptive_quota", 0)))
+        self._ebdr_protected_budget = int(getattr(args, "ebdr_protected_budget", 0))
+        self._ebdr_store_raw_selected = bool(int(getattr(args, "ebdr_store_raw_selected", 0)))
 
-        self._rded_per_class = int(args.rded_per_class)
-        self._rded_identity = bool(getattr(args, "rded_identity", False))
-        self._rded_debug = bool(getattr(args, "rded_debug", False))
+        self._ebdr_per_class = int(args.ebdr_per_class)
+        self._ebdr_identity = bool(getattr(args, "ebdr_identity", False))
+        self._ebdr_debug = bool(getattr(args, "ebdr_debug", False))
 
-        self._store_raw_replay = bool(int(getattr(args, "rded_store_raw_replay", 0)))
+        self._store_raw_replay = bool(int(getattr(args, "ebdr_store_raw_replay", 0)))
 
-        self._rded_factor = int(getattr(args, "rded_factor", 2))
-        self._rded_input_size = int(getattr(args, "rded_input_size", 32))
-        self._rded_max_scale_crops = float(getattr(args, "rded_max_scale_crops", 1.0))
-        self._tinyimg_cur_to_rded: Optional[torch.Tensor] = None
-        self._tinyimg_rded_to_cur: Optional[torch.Tensor] = None
-        self._tinyimg_map_k = int(getattr(args, "rded_tinyimg_map_k", 32))
-        self._buffer_augment = str(getattr(args, "rded_buffer_augment", "ricap_patchmix"))
-        self._replay_ce_weight = float(getattr(args, "rded_replay_ce_weight", 2.0))
-        self._der_weight = float(getattr(args, "rded_der_weight", 1.0))
-        self._ricap_beta = float(getattr(args, "rded_ricap_beta", 0.3))
-        self._patchmix_beta = float(getattr(args, "rded_patchmix_beta", 0.5))
-        self._patchmix_grid = max(1, int(getattr(args, "rded_patchmix_grid", 2)))
-        self._patchmix_prob = min(1.0, max(0.0, float(getattr(args, "rded_patchmix_prob", 0.5))))
+        self._ebdr_factor = int(getattr(args, "ebdr_factor", 2))
+        self._ebdr_input_size = int(getattr(args, "ebdr_input_size", 32))
+        self._ebdr_max_scale_crops = float(getattr(args, "ebdr_max_scale_crops", 1.0))
+        self._tinyimg_cur_to_ebdr: Optional[torch.Tensor] = None
+        self._tinyimg_ebdr_to_cur: Optional[torch.Tensor] = None
+        self._tinyimg_map_k = int(getattr(args, "ebdr_tinyimg_map_k", 32))
+        self._buffer_augment = str(getattr(args, "ebdr_buffer_augment", "ricap_patchmix"))
+        self._replay_ce_weight = float(getattr(args, "ebdr_replay_ce_weight", 2.0))
+        self._der_weight = float(getattr(args, "ebdr_der_weight", 1.0))
+        self._ricap_beta = float(getattr(args, "ebdr_ricap_beta", 0.3))
+        self._patchmix_beta = float(getattr(args, "ebdr_patchmix_beta", 0.5))
+        self._patchmix_grid = max(1, int(getattr(args, "ebdr_patchmix_grid", 2)))
+        self._patchmix_prob = min(1.0, max(0.0, float(getattr(args, "ebdr_patchmix_prob", 0.5))))
 
-        self._balance_steps = int(getattr(args, "rded_balance_steps", 120))
-        self._balance_lr_scale = float(getattr(args, "rded_balance_lr_scale", 0.1))
-        self._xder_gamma = float(getattr(args, "rded_xder_gamma", 0.85))
-        self._future_constraint = bool(int(getattr(args, "rded_future_constraint", 1)))
-        self._past_constraint = bool(int(getattr(args, "rded_past_constraint", 0)))
-        self._constr_eta = float(getattr(args, "rded_constr_eta", 0.1))
-        self._constr_margin = float(getattr(args, "rded_constr_margin", 0.3))
+        self._balance_steps = int(getattr(args, "ebdr_balance_steps", 120))
+        self._balance_lr_scale = float(getattr(args, "ebdr_balance_lr_scale", 0.1))
+        self._xder_gamma = float(getattr(args, "ebdr_xder_gamma", 0.85))
+        self._future_constraint = bool(int(getattr(args, "ebdr_future_constraint", 1)))
+        self._past_constraint = bool(int(getattr(args, "ebdr_past_constraint", 0)))
+        self._constr_eta = float(getattr(args, "ebdr_constr_eta", 0.1))
+        self._constr_margin = float(getattr(args, "ebdr_constr_margin", 0.3))
 
         # Explicit opt-in. Even when enabled, the helper below also checks the
         # dataset and storage route, so CIFAR-100, TinyImageNet, ImageNet-R,
         # composites, and every other settled path remain unchanged.
         self._c10_use_lode_derpp = bool(
-            int(getattr(args, "rded_c10_use_lode_derpp", 0))
+            int(getattr(args, "ebdr_c10_use_lode_derpp", 0))
         )
         self._c10_lode_alpha = float(
-            getattr(args, "rded_c10_lode_alpha", 0.2)
+            getattr(args, "ebdr_c10_lode_alpha", 0.2)
         )
         self._c10_lode_beta = float(
-            getattr(args, "rded_c10_lode_beta", 0.5)
+            getattr(args, "ebdr_c10_lode_beta", 0.5)
         )
         self._c10_lode_rho = float(
-            getattr(args, "rded_c10_lode_rho", 0.05)
+            getattr(args, "ebdr_c10_lode_rho", 0.05)
         )
         self._c10_lode_c = float(
-            getattr(args, "rded_c10_lode_c", 1.0)
+            getattr(args, "ebdr_c10_lode_c", 1.0)
         )
         # CIFAR-10 LODE persistent reservoir metadata. These fields are used
         # only by _use_cifar10_lode_derpp(); all other dataset/routes ignore them.
@@ -293,8 +293,8 @@ class ErRDED(Er):
         self._c10_lode_reservoir_slots: Dict[int, List[int]] = {}
 
         self.update_counter = torch.zeros(int(getattr(self.args, "buffer_size", 0) or 0), device=self.buffer.device)
-        self._teacher_dataset = str(getattr(args, "rded_teacher_dataset", "cifar100"))
-        self._teacher_arch = getattr(args, "rded_teacher_arch", None)
+        self._teacher_dataset = str(getattr(args, "ebdr_teacher_dataset", "cifar100"))
+        self._teacher_arch = getattr(args, "ebdr_teacher_arch", None)
 
         # Diagnostics only. These values never enter the training objective.
         self._c10_dbg_epoch_key = None
@@ -326,60 +326,60 @@ class ErRDED(Er):
         
         if getattr(self.dataset, "NAME", "").startswith("seq-tinyimg"):
             n_classes = int(getattr(self.dataset, "N_CLASSES", 200) or 200)
-            self._tinyimg_cur_to_rded = torch.full((n_classes,), -1, dtype=torch.long)
-            self._tinyimg_rded_to_cur = torch.full((200,), -1, dtype=torch.long)
+            self._tinyimg_cur_to_ebdr = torch.full((n_classes,), -1, dtype=torch.long)
+            self._tinyimg_ebdr_to_cur = torch.full((200,), -1, dtype=torch.long)
             if self._teacher_dataset == "cifar100":
                 self._teacher_dataset = "tinyimagenet"
-                args.rded_teacher_dataset = "tinyimagenet"
+                args.ebdr_teacher_dataset = "tinyimagenet"
             if self._teacher_arch is None:
                 self._teacher_arch = "resnet18_modified"
-                args.rded_teacher_arch = "resnet18_modified"
-            if self._rded_input_size == 32:
-                self._rded_input_size = 64
-                args.rded_input_size = 64
-        self._rded_replay_transform = self._build_rded_replay_transform()
+                args.ebdr_teacher_arch = "resnet18_modified"
+            if self._ebdr_input_size == 32:
+                self._ebdr_input_size = 64
+                args.ebdr_input_size = 64
+        self._ebdr_replay_transform = self._build_ebdr_replay_transform()
 
         cfg: Dict[str, Any] = dict(
-            iters=int(args.rded_iters),
-            lr=float(args.rded_lr),
-            augment=bool(args.rded_augment),
-            seed=int(args.rded_seed),
-            gather_bs=int(args.rded_gather_bs),
-            gather_workers=int(args.rded_gather_workers),
-            factor=int(getattr(args, "rded_factor", 2)),
-            num_crop=int(getattr(args, "rded_num_crop", 5)),
-            mipc=int(getattr(args, "rded_mipc", 600)),
-            input_size=int(getattr(args, "rded_input_size", 32)),
-            identity=bool(getattr(args, "rded_identity", False)),
-            debug=bool(getattr(args, "rded_debug", False)),
-            dataset_name=str(getattr(args, "rded_teacher_dataset", "cifar100")),
-            return_raw_selected=bool(getattr(args, "rded_store_raw_selected", 0)),
+            iters=int(args.ebdr_iters),
+            lr=float(args.ebdr_lr),
+            augment=bool(args.ebdr_augment),
+            seed=int(args.ebdr_seed),
+            gather_bs=int(args.ebdr_gather_bs),
+            gather_workers=int(args.ebdr_gather_workers),
+            factor=int(getattr(args, "ebdr_factor", 2)),
+            num_crop=int(getattr(args, "ebdr_num_crop", 5)),
+            mipc=int(getattr(args, "ebdr_mipc", 600)),
+            input_size=int(getattr(args, "ebdr_input_size", 32)),
+            identity=bool(getattr(args, "ebdr_identity", False)),
+            debug=bool(getattr(args, "ebdr_debug", False)),
+            dataset_name=str(getattr(args, "ebdr_teacher_dataset", "cifar100")),
+            return_raw_selected=bool(getattr(args, "ebdr_store_raw_selected", 0)),
 
             # Official EBDR interaction-energy selector.
-            interaction_energy=bool(int(getattr(args, "rded_interaction_energy", 0))),
-            interaction_lambda=float(getattr(args, "rded_interaction_lambda", 0.05)),
-            interaction_pool_mult=float(getattr(args, "rded_interaction_pool_mult", 2.0)),
-            interaction_temp=float(getattr(args, "rded_interaction_temp", 2.0)),
-            interaction_steps=int(getattr(args, "rded_interaction_steps", 5)),
+            interaction_energy=bool(int(getattr(args, "ebdr_interaction_energy", 0))),
+            interaction_lambda=float(getattr(args, "ebdr_interaction_lambda", 0.05)),
+            interaction_pool_mult=float(getattr(args, "ebdr_interaction_pool_mult", 2.0)),
+            interaction_temp=float(getattr(args, "ebdr_interaction_temp", 2.0)),
+            interaction_steps=int(getattr(args, "ebdr_interaction_steps", 5)),
         )
 
-        distill_teacher_arch = getattr(args, "rded_arch_name", None) or getattr(args, "rded_teacher_arch", None)
+        distill_teacher_arch = getattr(args, "ebdr_arch_name", None) or getattr(args, "ebdr_teacher_arch", None)
         if distill_teacher_arch:
             cfg["teacher_arch"] = str(distill_teacher_arch)
         teacher_ckpt = getattr(args, "teacher_ckpt", None)
         if teacher_ckpt:
             cfg["teacher_ckpt"] = teacher_ckpt
-        if getattr(args, "rded_gather_limit", None) is not None:
-            cfg["gather_limit"] = int(args.rded_gather_limit)
+        if getattr(args, "ebdr_gather_limit", None) is not None:
+            cfg["gather_limit"] = int(args.ebdr_gather_limit)
 
-        self._rded = RDEDDistiller(
+        self._ebdr = EBDRDistiller(
             cfg=cfg,
-            rded_root=args.rded_root,
-            main_py_rel=args.rded_bridge_rel,
+            ebdr_root=args.ebdr_root,
+            main_py_rel=args.ebdr_bridge_rel,
             backend=None,
         )
 
-        if int(getattr(args, "rded_use_slow_learner", 0)):
+        if int(getattr(args, "ebdr_use_slow_learner", 0)):
             self._reset_optimizer_for_slow_learner()
 
     class _XYDataset(Dataset):
@@ -426,7 +426,7 @@ class ErRDED(Er):
             if 0 <= yi < self.label_map.numel():
                 mapped = int(self.label_map[yi].item())
                 if mapped < 0:
-                    raise RuntimeError(f"TinyImageNet label {yi} has no RDED mapping.")
+                    raise RuntimeError(f"TinyImageNet label {yi} has no EBDR mapping.")
                 y = mapped
             return x, y
 
@@ -451,40 +451,40 @@ class ErRDED(Er):
 
     def _ensure_tinyimg_mapping(self, dataset: Dataset, device: torch.device, target_labels: List[int]) -> None:
         """
-        Fill current-label -> RDED-label mapping for TinyImageNet.
+        Fill current-label -> EBDR-label mapping for TinyImageNet.
 
-        Mammoth TinyImageNet class ids and RDED TinyImageNet class ids may not use
+        Mammoth TinyImageNet class ids and EBDR TinyImageNet class ids may not use
         the same ordering. This function uses the static mapping table already
         defined at the top of the file:
-            _TINYIMG_MAMMOTH_TO_RDED
-            _TINYIMG_RDED_TO_MAMMOTH
+            _TINYIMG_MAMMOTH_TO_EBDR
+            _TINYIMG_EBDR_TO_MAMMOTH
         """
-        if self._tinyimg_cur_to_rded is None or self._tinyimg_rded_to_cur is None:
+        if self._tinyimg_cur_to_ebdr is None or self._tinyimg_ebdr_to_cur is None:
             return
 
         target_labels = [int(c) for c in target_labels]
         if not target_labels:
             return
 
-        n_cur = int(self._tinyimg_cur_to_rded.numel())
-        n_rded = int(self._tinyimg_rded_to_cur.numel())
+        n_cur = int(self._tinyimg_cur_to_ebdr.numel())
+        n_ebdr = int(self._tinyimg_ebdr_to_cur.numel())
 
         for c in target_labels:
             if c < 0 or c >= n_cur:
                 continue
 
-            rded_id = int(_TINYIMG_MAMMOTH_TO_RDED[c])
+            ebdr_id = int(_TINYIMG_MAMMOTH_TO_EBDR[c])
 
-            if rded_id < 0 or rded_id >= n_rded:
+            if ebdr_id < 0 or ebdr_id >= n_ebdr:
                 raise RuntimeError(
-                    f"TinyImageNet mapping invalid: current label {c} maps to RDED label {rded_id}."
+                    f"TinyImageNet mapping invalid: current label {c} maps to EBDR label {ebdr_id}."
                 )
 
-            self._tinyimg_cur_to_rded[c] = int(rded_id)
-            self._tinyimg_rded_to_cur[rded_id] = int(c)
+            self._tinyimg_cur_to_ebdr[c] = int(ebdr_id)
+            self._tinyimg_ebdr_to_cur[ebdr_id] = int(c)
 
-        if getattr(self, "_rded_debug", False):
-            mapped = int((self._tinyimg_cur_to_rded >= 0).sum().item())
+        if getattr(self, "_ebdr_debug", False):
+            mapped = int((self._tinyimg_cur_to_ebdr >= 0).sum().item())
             print(
                 "[TINY MAP DEBUG]",
                 f"mapped_n={mapped}",
@@ -574,17 +574,17 @@ class ErRDED(Er):
             pass
         return None, None
 
-    def _build_rded_replay_transform(self) -> tv_transforms.Compose:
-        factor = max(1, int(self._rded_factor))
+    def _build_ebdr_replay_transform(self) -> tv_transforms.Compose:
+        factor = max(1, int(self._ebdr_factor))
         scale_min = 1.0 / float(factor)
-        scale_max = float(self._rded_max_scale_crops)
+        scale_max = float(self._ebdr_max_scale_crops)
         if scale_max < scale_min:
             scale_max = scale_min
 
         augment = [
             ShufflePatches(factor),
             tv_transforms.RandomResizedCrop(
-                size=self._rded_input_size,
+                size=self._ebdr_input_size,
                 scale=(scale_min, scale_max),
                 antialias=True,
             ),
@@ -709,7 +709,7 @@ class ErRDED(Er):
         )
         self._rebuild_c10_lode_reservoir_slot_map()
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             counts = {
                 int(cls): len(slots)
                 for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
@@ -810,7 +810,7 @@ class ErRDED(Er):
         self.buffer.num_seen_examples = reservoir_start + keep_n
         self._rebuild_c10_lode_reservoir_slot_map()
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             counts = {
                 int(cls): len(slots)
                 for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
@@ -850,7 +850,7 @@ class ErRDED(Er):
         )
         self._rebuild_c10_lode_reservoir_slot_map()
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             reservoir_counts = {
                 int(cls): len(slots)
                 for cls, slots in sorted(self._c10_lode_reservoir_slots.items())
@@ -907,7 +907,7 @@ class ErRDED(Er):
             )
             writable_capacity = reservoir_capacity
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             print(
                 "[CIFAR10-LODE-BUFFER-PREP]",
                 f"task={task_id}",
@@ -1011,7 +1011,7 @@ class ErRDED(Er):
         self.buffer.num_seen_examples = min(capacity, physically_filled)
 
         if (
-            self._rded_debug
+            self._ebdr_debug
             and self._c10_lode_reservoir_filled >= online_capacity
             and not bool(getattr(self, "_c10_lode_online_full_announced", False))
         ):
@@ -1035,8 +1035,8 @@ class ErRDED(Er):
             )
 
     def begin_task(self, dataset):
-        if getattr(self, "_rded_debug", False):
-            print(f"[DBG] ErRDED.begin_task called: current_task={getattr(self, 'current_task', None)}")
+        if getattr(self, "_ebdr_debug", False):
+            print(f"[DBG] ErEBDR.begin_task called: current_task={getattr(self, 'current_task', None)}")
 
         try:
             super().begin_task(dataset)
@@ -1048,7 +1048,7 @@ class ErRDED(Er):
         if self._use_cifar10_lode_derpp():
             self._prepare_c10_lode_online_buffer()
 
-        if self._tinyimg_cur_to_rded is None:
+        if self._tinyimg_cur_to_ebdr is None:
             return
 
         device = self._get_device()
@@ -1073,13 +1073,13 @@ class ErRDED(Er):
         cur_labels = self._seen_classes(ds, device)
         self._ensure_tinyimg_mapping(ds, device, cur_labels)
 
-        if getattr(self, "_rded_debug", False):
-            cur_to_rded = self._tinyimg_cur_to_rded
-            print(f"[DBG BEGIN_TASK_MAP] mapped_n={int((cur_to_rded>=0).sum())} "
+        if getattr(self, "_ebdr_debug", False):
+            cur_to_ebdr = self._tinyimg_cur_to_ebdr
+            print(f"[DBG BEGIN_TASK_MAP] mapped_n={int((cur_to_ebdr>=0).sum())} "
                 f"cur_labels_minmax={(min(cur_labels), max(cur_labels)) if cur_labels else None}")
 
     def _forward_unbiased(self, inputs: torch.Tensor) -> torch.Tensor:
-        if isinstance(self.net, _RDEDLogitBiasWrapper):
+        if isinstance(self.net, _EBDRLogitBiasWrapper):
             return self.net.forward_unbiased(inputs)
         return self.net(inputs)
 
@@ -1256,7 +1256,7 @@ class ErRDED(Er):
         ).lower().replace("_", "-")
         return (
             ds_name in ("seq-cifar10", "cifar10")
-            and bool(getattr(self, "_rded_store_raw_selected", False))
+            and bool(getattr(self, "_ebdr_store_raw_selected", False))
             and not bool(getattr(self, "_store_raw_replay", False))
         )
 
@@ -1265,7 +1265,7 @@ class ErRDED(Er):
         Enable LODE-DER++ only for the isolated CIFAR-10 raw-selected path.
 
         The explicit flag makes this experiment reversible, while the route
-        check guarantees that all other datasets and RDED modes execute the
+        check guarantees that all other datasets and EBDR modes execute the
         pre-existing implementation byte-for-byte through _observe_existing().
         """
         return (
@@ -1274,7 +1274,7 @@ class ErRDED(Er):
         )
 
     def _c10_debug_enabled(self) -> bool:
-        return bool(getattr(self, "_rded_debug", False)) and self._is_cifar10_raw_selected_route()
+        return bool(getattr(self, "_ebdr_debug", False)) and self._is_cifar10_raw_selected_route()
 
     def _c10_dbg_add(self, name: str, value: float, weight: int = 1) -> None:
         if not np.isfinite(float(value)) or int(weight) <= 0:
@@ -1495,7 +1495,7 @@ class ErRDED(Er):
             flush=True,
         )
 
-        base = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+        base = self.net.model if isinstance(self.net, _EBDRLogitBiasWrapper) else self.net
         linear_layers = [m for m in base.modules() if isinstance(m, nn.Linear)]
         if linear_layers:
             head = linear_layers[-1]
@@ -1727,8 +1727,8 @@ class ErRDED(Er):
             return None
         return inputs, labels, logits
 
-    def _make_current_model_rded_scorer(self, device: torch.device) -> nn.Module:
-        base = self.net.model if isinstance(self.net, _RDEDLogitBiasWrapper) else self.net
+    def _make_current_model_ebdr_scorer(self, device: torch.device) -> nn.Module:
+        base = self.net.model if isinstance(self.net, _EBDRLogitBiasWrapper) else self.net
         scorer_base = copy.deepcopy(base).to(device)
         scorer_base.eval()
         for p in scorer_base.parameters():
@@ -1736,14 +1736,14 @@ class ErRDED(Er):
         mean, std = self._infer_dataset_norm_stats()
         output_perm = None
 
-        if self._tinyimg_cur_to_rded is not None:
+        if self._tinyimg_cur_to_ebdr is not None:
             output_perm = torch.tensor(
-                _TINYIMG_RDED_TO_MAMMOTH,
+                _TINYIMG_EBDR_TO_MAMMOTH,
                 dtype=torch.long,
                 device=device,
             )
 
-        scorer = _CurrentModelRDEDScorer(
+        scorer = _CurrentModelEBDRScorer(
             scorer_base,
             mean,
             std,
@@ -1753,7 +1753,7 @@ class ErRDED(Er):
         return scorer
 
 
-    def _get_rded_protected_budget(self) -> int:
+    def _get_ebdr_protected_budget(self) -> int:
         capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
 
         # CIFAR-10 raw-selected LODE only: reserve exactly half of the existing
@@ -1762,7 +1762,7 @@ class ErRDED(Er):
         if self._use_cifar10_lode_derpp():
             return max(1, capacity // 2)
 
-        budget = int(getattr(self, "_rded_protected_budget", 0))
+        budget = int(getattr(self, "_ebdr_protected_budget", 0))
         if budget <= 0:
             budget = int(getattr(self.args, "buffer_size", 0))
         return max(1, min(budget, capacity))
@@ -1842,9 +1842,9 @@ class ErRDED(Er):
         """
         Rebuild protected buffer from old + new crops.
         For each class, keep first target_count samples.
-        Since RDED output order is score-ranked, this keeps top crops.
+        Since EBDR output order is score-ranked, this keeps top crops.
         """
-        budget = self._get_rded_protected_budget()
+        budget = self._get_ebdr_protected_budget()
 
         parts_x, parts_y, parts_logits, parts_task = [], [], [], []
 
@@ -1882,7 +1882,7 @@ class ErRDED(Er):
 
             remain = need - take_old
 
-            # For current/new classes, take new RDED crops.
+            # For current/new classes, take new EBDR crops.
             if remain > 0 and new_x is not None and new_y is not None:
                 idx_new = self._first_indices_for_class(new_y.to(self.buffer.device), c, remain)
                 take_new = min(int(idx_new.numel()), remain)
@@ -1942,11 +1942,11 @@ class ErRDED(Er):
         if packed_task is not None and hasattr(self.buffer, "task_labels"):
             self.buffer.task_labels[:packed_task.size(0)] = packed_task.to(self.buffer.device)
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             uniq, cnt = torch.unique(packed_y.detach().cpu(), return_counts=True)
             counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
             print(
-                "[ErRDED-DEBUG] adaptive RDED protected rebuild:",
+                "[ErEBDR-DEBUG] adaptive EBDR protected rebuild:",
                 f"budget={budget}",
                 f"filled={packed_x.size(0)}",
                 f"counts_head={list(counts.items())[:20]}",
@@ -1955,7 +1955,7 @@ class ErRDED(Er):
 
 
 
-    def _select_c10_boundary_mixed_rded(
+    def _select_c10_boundary_mixed_ebdr(
         self,
         xs: torch.Tensor,
         ys: torch.Tensor,
@@ -1967,7 +1967,7 @@ class ErRDED(Er):
 
         Build each protected class subset from two complementary parts:
 
-          * easy/RDED half: high-margin, correctly classified samples;
+          * easy/EBDR half: high-margin, correctly classified samples;
           * boundary half: correctly classified samples from the lower-middle
             margin range, excluding the most ambiguous tail.
 
@@ -2048,7 +2048,7 @@ class ErRDED(Er):
             if correct_local.numel() > 0:
                 correct_margins = cls_margin.index_select(0, correct_local)
 
-                # Easy half: largest margins.  A tiny RDED-rank tie breaker
+                # Easy half: largest margins.  A tiny EBDR-rank tie breaker
                 # preserves the original backend preference when margins tie.
                 easy_order = torch.argsort(correct_margins, descending=True)
                 easy_take = min(easy_need, int(easy_order.numel()))
@@ -2089,7 +2089,7 @@ class ErRDED(Er):
                         boundary_local = band.index_select(0, boundary_order[:take]).tolist()
 
             # Fallbacks keep the exact quota even when the model has few
-            # correct candidates.  They preserve RDED output order and never
+            # correct candidates.  They preserve EBDR output order and never
             # duplicate a sample.
             already = set(int(i) for i in easy_local + boundary_local)
             if len(boundary_local) < boundary_need:
@@ -2130,7 +2130,7 @@ class ErRDED(Er):
             selected_global = cls_idx.index_select(0, selected_tensor)
             chosen_global.extend(int(i) for i in selected_global.tolist())
 
-            if self._rded_debug:
+            if self._ebdr_debug:
                 easy_m = [float(cls_margin[i].item()) for i in easy_local[:easy_need]]
                 boundary_m = [float(cls_margin[i].item()) for i in boundary_local[:boundary_need]]
                 debug_parts.append(
@@ -2153,7 +2153,7 @@ class ErRDED(Er):
         xs_out = xs.index_select(0, chosen)
         ys_out = ys.index_select(0, chosen.to(ys.device))
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             summary = {
                 int(c): {
                     "keep": int(need),
@@ -2192,12 +2192,12 @@ class ErRDED(Er):
         Stored target:
             mean_s f_theta(patch_s)
 
-        This is gated by --rded_target_mode patch_avg so old behavior is unchanged.
+        This is gated by --ebdr_target_mode patch_avg so old behavior is unchanged.
         """
         if xs_raw is None or xs_raw.numel() == 0:
             return torch.empty(0, device=device)
 
-        factor = max(1, int(getattr(self, "_rded_factor", 1)))
+        factor = max(1, int(getattr(self, "_ebdr_factor", 1)))
         bs = int(getattr(self.args, "batch_size", 128) or 128)
 
         logits_chunks = []
@@ -2252,13 +2252,13 @@ class ErRDED(Er):
         return torch.cat(logits_chunks, dim=0)
 
 
-    def _add_rded_current_task_to_protected_buffer(self, dataset, device: torch.device) -> None:
+    def _add_ebdr_current_task_to_protected_buffer(self, dataset, device: torch.device) -> None:
         """
-        Distill the just-finished task with RDED and write the resulting cropped/RDED images
+        Distill the just-finished task with EBDR and write the resulting cropped/EBDR images
         into the protected part of the buffer. No raw not_aug_inputs are stored here.
         """
-        if self._rded is None:
-            raise RuntimeError("RDED distiller was not initialized.")
+        if self._ebdr is None:
+            raise RuntimeError("EBDR distiller was not initialized.")
 
         try:
             raw_ds = self._extract_indexable_train_ds(dataset)
@@ -2284,20 +2284,20 @@ class ErRDED(Er):
         current_classes_mammoth = self._seen_classes(distill_ds_mammoth, device)
         current_classes_mammoth = sorted(int(c) for c in current_classes_mammoth)
 
-        # Use a separate RDED-label version only for RDED distillation.
-        distill_ds_rded = distill_ds_mammoth
+        # Use a separate EBDR-label version only for EBDR distillation.
+        distill_ds_ebdr = distill_ds_mammoth
 
-        if self._tinyimg_cur_to_rded is not None and not self._rded_identity:
+        if self._tinyimg_cur_to_ebdr is not None and not self._ebdr_identity:
             self._ensure_tinyimg_mapping(distill_ds_mammoth, device, current_classes_mammoth)
-            distill_ds_rded = self._LabelMapDataset(distill_ds_mammoth, self._tinyimg_cur_to_rded)
+            distill_ds_ebdr = self._LabelMapDataset(distill_ds_mammoth, self._tinyimg_cur_to_ebdr)
             tinyimg_label_map = True
 
         old_x, old_y, old_logits, old_task_labels = self._get_old_protected_pack()
 
         current_classes = current_classes_mammoth
 
-        if self._rded_adaptive_quota:
-            budget = self._get_rded_protected_budget()
+        if self._ebdr_adaptive_quota:
+            budget = self._get_ebdr_protected_budget()
 
             old_classes = []
             if old_y is not None and old_y.numel() > 0:
@@ -2309,38 +2309,38 @@ class ErRDED(Er):
             per_class = max([target_counts.get(c, 0) for c in current_classes] + [0])
         else:
             target_counts = None
-            per_class = int(self._rded_per_class)
+            per_class = int(self._ebdr_per_class)
 
         if per_class <= 0:
             return
 
-        rded_teacher = self._make_current_model_rded_scorer(device)
-        self._rded.cfg["teacher_model"] = rded_teacher
+        ebdr_teacher = self._make_current_model_ebdr_scorer(device)
+        self._ebdr.cfg["teacher_model"] = ebdr_teacher
 
         # CIFAR-10 raw-selected route only:
         # rank raw images using only classes learned so far. This prevents
         # untrained future-class logits from affecting selection scores.
         if self._is_cifar10_raw_selected_route():
-            self._rded.cfg["raw_score_seen_classes"] = int(self.n_seen_classes)
+            self._ebdr.cfg["raw_score_seen_classes"] = int(self.n_seen_classes)
 
         # Boundary-mixed EBDR needs a temporary candidate pool.  The
         # persistent buffer size is unchanged; only end_task selection sees
         # up to 2x candidates per current class.
         distill_per_class = int(per_class)
         if self._use_cifar10_lode_derpp():
-            max_pool = int(getattr(self.args, "rded_mipc", 300) or 300)
+            max_pool = int(getattr(self.args, "ebdr_mipc", 300) or 300)
             distill_per_class = min(max_pool, max(int(per_class), 2 * int(per_class)))
 
         try:
-            synth_ds = self._rded.distill(
-                distill_ds_rded,
+            synth_ds = self._ebdr.distill(
+                distill_ds_ebdr,
                 per_class=distill_per_class,
                 device=str(device),
             )
         finally:
-            self._rded.cfg.pop("teacher_model", None)
-            self._rded.cfg.pop("raw_score_seen_classes", None)
-            del rded_teacher
+            self._ebdr.cfg.pop("teacher_model", None)
+            self._ebdr.cfg.pop("raw_score_seen_classes", None)
+            del ebdr_teacher
             if device.type == "cuda":
                 torch.cuda.empty_cache()
         if len(synth_ds) == 0:
@@ -2349,12 +2349,12 @@ class ErRDED(Er):
         xs = torch.stack([synth_ds[i][0] for i in range(len(synth_ds))], dim=0)
         ys = torch.tensor([int(synth_ds[i][1]) for i in range(len(synth_ds))], dtype=torch.long)
 
-        if tinyimg_label_map and self._tinyimg_rded_to_cur is not None:
-            ys = self._tinyimg_rded_to_cur[ys]
+        if tinyimg_label_map and self._tinyimg_ebdr_to_cur is not None:
+            ys = self._tinyimg_ebdr_to_cur[ys]
             if int((ys < 0).any().item()):
                 raise RuntimeError("TinyImageNet: some distilled labels could not be mapped back to current ids.")
 
-        # Match Mammoth dataset resolution if the RDED backend returned a different size.
+        # Match Mammoth dataset resolution if the EBDR backend returned a different size.
         try:
             sample = raw_ds[0]
             if isinstance(sample, (tuple, list)) and len(sample) >= 1:
@@ -2373,7 +2373,7 @@ class ErRDED(Er):
         # Convert the temporary pool into the exact protected quota.
         # This is isolated to the CIFAR-10 raw-selected LODE route.
         if self._use_cifar10_lode_derpp():
-            if self._rded_adaptive_quota and target_counts is not None:
+            if self._ebdr_adaptive_quota and target_counts is not None:
                 requested_current = {
                     int(c): int(target_counts.get(int(c), 0))
                     for c in current_classes
@@ -2381,7 +2381,7 @@ class ErRDED(Er):
                 }
             else:
                 requested_current = {int(c): int(per_class) for c in current_classes}
-            xs, ys = self._select_c10_boundary_mixed_rded(
+            xs, ys = self._select_c10_boundary_mixed_ebdr(
                 xs=xs,
                 ys=ys,
                 requested_counts=requested_current,
@@ -2393,18 +2393,18 @@ class ErRDED(Er):
         current_filled = int(getattr(self.buffer, "_protected_filled", 0))
         capacity = int(getattr(self.buffer, "buffer_size", self.args.buffer_size))
 
-        if self._rded_adaptive_quota:
+        if self._ebdr_adaptive_quota:
             write_n = int(xs.size(0))
         else:
             free = max(0, capacity - current_filled)
             if free <= 0:
-                if self._rded_debug:
-                    print("[ErRDED-DEBUG] protected buffer is full; skipping new RDED samples.")
+                if self._ebdr_debug:
+                    print("[ErEBDR-DEBUG] protected buffer is full; skipping new EBDR samples.")
                 return
 
             write_n = min(int(xs.size(0)), free)
-            if write_n < xs.size(0) and self._rded_debug:
-                print(f"[ErRDED-DEBUG] truncating RDED samples {xs.size(0)} -> {write_n} due to protected capacity.")
+            if write_n < xs.size(0) and self._ebdr_debug:
+                print(f"[ErEBDR-DEBUG] truncating EBDR samples {xs.size(0)} -> {write_n} due to protected capacity.")
 
         xs = xs[:write_n].detach()
         ys = ys[:write_n].detach().long()
@@ -2412,7 +2412,7 @@ class ErRDED(Er):
         was_training = self.net.training
         self.net.eval()
         with torch.no_grad():
-            if self._rded_target_mode == "patch_avg":
+            if self._ebdr_target_mode == "patch_avg":
                 logits_add = self._patch_average_logits_for_composites(
                     xs[:write_n],
                     device=device,
@@ -2443,7 +2443,7 @@ class ErRDED(Er):
         ys_add = ys.to(self.buffer.device, non_blocking=True)
         logits_add = logits_add.to(self.buffer.device, non_blocking=True)
 
-        if self._rded_adaptive_quota:
+        if self._ebdr_adaptive_quota:
             self._rebuild_protected_with_targets(
                 old_x=old_x,
                 old_y=old_y,
@@ -2492,11 +2492,11 @@ class ErRDED(Er):
         if hasattr(self.buffer, "task_labels"):
             self.buffer.task_labels[current_filled:target_protected] = int(self.current_task)
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             uniq, cnt = torch.unique(ys_add.detach().cpu(), return_counts=True)
             counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
             print(
-                f"[ErRDED-DEBUG] added RDED protected samples={write_n} "
+                f"[ErEBDR-DEBUG] added EBDR protected samples={write_n} "
                 f"protected={target_protected}/{capacity} counts={counts}"
             )
 
@@ -2509,13 +2509,13 @@ class ErRDED(Er):
             # rebuild only the half-buffer EBDR prefix.
             if int(getattr(self, "current_task", 0)) == 0:
                 self._stage_c10_lode_task1_reservoir_suffix()
-            self._add_rded_current_task_to_protected_buffer(dataset, device)
+            self._add_ebdr_current_task_to_protected_buffer(dataset, device)
             self._finalize_c10_lode_persistent_partition()
         elif self._store_raw_replay:
             self._xder_reduce_old_buffer()
             self._xder_add_current_task_to_buffer(dataset, device)
         else:
-            self._add_rded_current_task_to_protected_buffer(dataset, device)
+            self._add_ebdr_current_task_to_protected_buffer(dataset, device)
 
         if float(self._der_weight) != 0.0:
             self._xder_update_future_past_logits(device)
@@ -2542,7 +2542,7 @@ class ErRDED(Er):
         )
         self.net.train(was_training)
 
-        if self._rded_debug:
+        if self._ebdr_debug:
             try:
                 labels_tensor = getattr(self.buffer, "labels", None)
                 if labels_tensor is not None:
@@ -2551,11 +2551,11 @@ class ErRDED(Er):
                     counts = {int(k): int(v) for k, v in zip(uniq, cnt)}
                     prot = int(getattr(self.buffer, "_protected_filled", getattr(self.buffer, "protected_size", 0)))
                     print(
-                        f"[ErRDED-DEBUG] buffer counts={counts} "
+                        f"[ErEBDR-DEBUG] buffer counts={counts} "
                         f"buffer_len={len(self.buffer)} protected_filled={prot}"
                     )
             except Exception as e:
-                print(f"[ErRDED-DEBUG] count computation failed: {e}")
+                print(f"[ErEBDR-DEBUG] count computation failed: {e}")
 
         try:
             super().end_task(dataset)
@@ -2583,8 +2583,8 @@ class ErRDED(Er):
                 flush=True,
             )
 
-        backbone_lr = float(getattr(self.args, "rded_backbone_lr", 1e-4))
-        head_lr = getattr(self.args, "rded_head_lr", None)
+        backbone_lr = float(getattr(self.args, "ebdr_backbone_lr", 1e-4))
+        head_lr = getattr(self.args, "ebdr_head_lr", None)
         head_lr = float(getattr(self.args, "lr", 0.001) if head_lr is None else head_lr)
 
         param_groups = []
@@ -2981,7 +2981,7 @@ class ErRDED(Er):
             )
 
         # Every non-LODE path, including all non-CIFAR10 datasets, executes
-        # the exact pre-existing ER_RDED observe implementation.
+        # the exact pre-existing ER_EBDR observe implementation.
         return self._observe_existing(
             inputs=inputs,
             labels=labels,
