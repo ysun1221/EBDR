@@ -196,7 +196,7 @@ def selector(
             effective_batch_size,
             device=execution_device,
         )
-        crop_losses = _per_sample_cross_entropy(predictions, repeated_labels).reshape(
+        crop_losses = _pace_cp_energy(predictions, repeated_labels).reshape(
             m,
             original_shape[0],
         )
@@ -506,7 +506,7 @@ def _synthesize_images(options: Namespace, teacher: nn.Module, device: torch.dev
         batch_size=options.mipc,
         shuffle=False,
         num_workers=options.workers,
-        pin_memory=True,
+        pin_memory=False,
     )
 
     for local_label, (candidate_crops, candidate_labels) in enumerate(tqdm(candidate_loader)):
@@ -1189,3 +1189,206 @@ def distill_dataset(
         x_s = torch.stack(xs, dim=0)
         y_s = torch.tensor(ys, dtype=torch.long)
         return x_s, y_s
+
+# PACE_CP_SOFT_V2
+_pace_cp_state = None
+
+_pace_cp_original_ce = globals().get(
+    "_per_sample_cross_entropy",
+    lambda logits, labels: F.cross_entropy(
+        logits, labels, reduction="none"
+    ),
+)
+
+def _pace_cp_energy(logits, labels, *args, **kwargs):
+    state = _pace_cp_state
+    if state is None:
+        return _pace_cp_original_ce(logits, labels)
+
+    import math
+
+    probs = torch.softmax(logits.float(), dim=1)
+    labels = labels.to(logits.device).long().reshape(-1)
+    n, m = state["n"], state["m"]
+
+    if logits.shape[0] != n * m or labels.numel() != n * m:
+        raise RuntimeError("CP selector shape mismatch")
+
+    true_score = 1.0 - probs.gather(
+        1, labels[:, None]
+    ).squeeze(1)
+
+    cal_n = min(
+        max(1, int(n * state["fraction"])),
+        n - state["count"],
+    )
+    if cal_n < 2:
+        raise RuntimeError(
+            "CP requires at least 2 calibration images "
+            "beyond the patch quota. Increase --ebdr_mipc."
+        )
+
+    gen = torch.Generator().manual_seed(
+        state["seed"] + state["call"]
+    )
+    cal_ids = torch.randperm(
+        n, generator=gen
+    )[:cal_n].to(logits.device)
+
+    crop_ids = torch.randint(
+        m, (cal_n,), generator=gen
+    ).to(logits.device)
+
+    # Existing selector uses crop-major ordering: [m, n].
+    cal_scores = true_score.reshape(m, n)[crop_ids, cal_ids]
+    rank = math.ceil((cal_n + 1) * (1.0 - state["alpha"]))
+
+    if rank > cal_n:
+        q = cal_scores.new_tensor(float("inf"))
+    else:
+        q = torch.kthvalue(cal_scores, max(1, rank)).values
+
+    prediction_sets = (1.0 - probs) <= q
+    covered = prediction_sets.gather(
+        1, labels[:, None]
+    ).squeeze(1)
+    sizes = prediction_sets.sum(dim=1).float()
+
+    ambiguity = (
+        (sizes - 1).clamp_min(0)
+        / max(1, probs.shape[1] - 1)
+    )
+    penalty = (~covered).float() + ambiguity
+    energy = true_score + state["weight"] * penalty
+    energy = energy.reshape(m, n)
+
+    # Reserve entire source images for calibration.
+    energy[:, cal_ids] = float("inf")
+    valid = torch.ones(
+        n, dtype=torch.bool, device=logits.device
+    )
+    valid[cal_ids] = False
+
+    columns = torch.arange(n, device=logits.device)
+    best = energy.argmin(dim=0)
+    best_values = energy[best, columns]
+    chosen = best_values.argsort()[:state["count"]]
+    chosen_flat = best[chosen] * n + chosen
+
+    baseline = true_score.reshape(m, n).min(dim=0).values
+    baseline[cal_ids] = float("inf")
+    baseline_chosen = baseline.argsort()[:state["count"]]
+    changed = 1.0 - torch.isin(
+        chosen, baseline_chosen
+    ).float().mean().item()
+
+    state["stats"].append((
+        cal_n,
+        q.item(),
+        covered.reshape(m, n)[:, valid].float().mean().item(),
+        sizes.reshape(m, n)[:, valid].mean().item(),
+        covered[chosen_flat].float().mean().item(),
+        changed,
+    ))
+    return energy.reshape(-1)
+
+
+_pace_cp_original_selector = selector
+_pace_cp_original_distill = distill_dataset
+
+
+def selector(*args, **kwargs):
+    import inspect
+
+    if _pace_cp_state is not None:
+        bound = inspect.signature(
+            _pace_cp_original_selector
+        ).bind(*args, **kwargs)
+        bound.apply_defaults()
+        crops = bound.arguments["crop_batches"]
+        _pace_cp_state.update(
+            n=int(crops.shape[0]),
+            m=int(crops.shape[1]),
+            count=int(bound.arguments["selection_count"]),
+        )
+        _pace_cp_state["call"] += 1
+
+    return _pace_cp_original_selector(*args, **kwargs)
+
+
+def distill_dataset(*args, **kwargs):
+    global _pace_cp_state
+    import inspect
+
+    enabled = bool(kwargs.pop("cp_soft", False))
+    alpha = float(kwargs.pop("cp_alpha", 0.1))
+    weight = float(kwargs.pop("cp_weight", 0.5))
+    fraction = float(kwargs.pop("cp_cal_fraction", 0.2))
+
+    if not enabled:
+        return _pace_cp_original_distill(*args, **kwargs)
+
+    if not (0 < alpha < 1 and 0 < fraction < 1 and weight > 0):
+        raise ValueError(
+            "CP requires 0<alpha,fraction<1 and weight>0"
+        )
+
+    if (
+        kwargs.get("return_raw_selected", False)
+        or kwargs.get("interaction_energy", False)
+        or kwargs.get("cp_unary", False)
+    ):
+        raise ValueError(
+            "Use composite storage, interaction_energy=0 "
+            "and disable older cp_unary."
+        )
+
+    bound = inspect.signature(
+        _pace_cp_original_distill
+    ).bind(*args, **kwargs)
+    bound.apply_defaults()
+
+    previous = _pace_cp_state
+    _pace_cp_state = dict(
+        alpha=alpha,
+        weight=weight,
+        fraction=fraction,
+        seed=int(bound.arguments.get("seed", 1)),
+        call=0,
+        stats=[],
+    )
+
+    print(
+        f"[EBDR-CP-SOFT] active=1 alpha={alpha} "
+        f"weight={weight} cal_fraction={fraction}",
+        flush=True,
+    )
+
+    try:
+        result = _pace_cp_original_distill(*args, **kwargs)
+        stats = _pace_cp_state["stats"]
+
+        if not stats:
+            raise RuntimeError(
+                "CP enabled but patch selector was never reached"
+            )
+
+        count = len(stats)
+        avg = [
+            sum(row[i] for row in stats) / count
+            for i in range(6)
+        ]
+
+        print(
+            f"[EBDR-CP-SUMMARY] classes={count} "
+            f"cal_n_mean={avg[0]:.1f} "
+            f"q_mean={avg[1]:.4f} "
+            f"candidate_label_in_set={avg[2]:.3f} "
+            f"set_size={avg[3]:.2f} "
+            f"selected_label_in_set={avg[4]:.3f} "
+            f"selection_changed={avg[5]:.3f}",
+            flush=True,
+        )
+        return result
+    finally:
+        _pace_cp_state = previous

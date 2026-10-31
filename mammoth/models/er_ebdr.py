@@ -2562,63 +2562,49 @@ class ErEBDR(Er):
         except Exception:
             pass
 
-    def _reset_optimizer_for_slow_learner(self) -> None:
-        """Use a small LR for the pretrained backbone and normal LR for the head."""
-        backbone_params = []
-        head_params = []
-        head_keywords = ("head", "classifier", "fc")
+    def get_optimizer(self, params=None, lr=None):
+        """Preserve slow-learner groups whenever Mammoth recreates the optimizer."""
+        if not int(getattr(self.args, "ebdr_use_slow_learner", 0)) or params is not None:
+            return super().get_optimizer(params=params, lr=lr)
 
+        backbone_params, head_params = [], []
         for name, p in self.net.named_parameters():
             if not p.requires_grad:
                 continue
-            if any(k in name.lower() for k in head_keywords):
-                head_params.append(p)
-            else:
-                backbone_params.append(p)
-
-        if len(head_params) == 0:
-            print(
-                "[SLOW-LEARNER WARNING] No classifier/head parameters found. "
-                "All trainable params will use backbone LR.",
-                flush=True,
-            )
-
-        backbone_lr = float(getattr(self.args, "ebdr_backbone_lr", 1e-4))
+            is_head = any(part in {"head", "heads", "classifier", "fc"}
+                          for part in name.lower().split("."))
+            (head_params if is_head else backbone_params).append(p)
+        if not backbone_params or not head_params:
+            raise RuntimeError("Slow learner requires nonempty backbone and classifier groups.")
+        backbone_lr = float(self.args.ebdr_backbone_lr)
         head_lr = getattr(self.args, "ebdr_head_lr", None)
-        head_lr = float(getattr(self.args, "lr", 0.001) if head_lr is None else head_lr)
+        head_lr = float(self.args.lr if head_lr is None else head_lr)
+        groups = [
+            {"params": backbone_params, "lr": backbone_lr, "name": "backbone"},
+            {"params": head_params, "lr": head_lr, "name": "head"},
+        ]
+        return super().get_optimizer(params=groups, lr=lr)
 
-        param_groups = []
-        if backbone_params:
-            param_groups.append({"params": backbone_params, "lr": backbone_lr})
-        if head_params:
-            param_groups.append({"params": head_params, "lr": head_lr})
+    def _reset_optimizer_for_slow_learner(self) -> None:
+        self.opt = self.get_optimizer()
 
-        opt_name = str(getattr(self.args, "optimizer", "sgd")).lower()
-        weight_decay = float(getattr(self.args, "optim_wd", 0.0))
-        momentum = float(getattr(self.args, "optim_mom", 0.0))
-        nesterov = bool(getattr(self.args, "optim_nesterov", False))
-
-        if opt_name == "sgd":
-            self.opt = torch.optim.SGD(
-                param_groups, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov
-            )
-        elif opt_name == "adam":
-            self.opt = torch.optim.Adam(param_groups, weight_decay=weight_decay)
-        elif opt_name == "adamw":
-            self.opt = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
-        else:
-            raise ValueError(f"Unsupported optimizer for slow learner: {opt_name}")
-
-        print(
-            "[SLOW-LEARNER]",
-            f"optimizer={opt_name}",
-            f"backbone_params={sum(p.numel() for p in backbone_params)}",
-            f"head_params={sum(p.numel() for p in head_params)}",
-            f"backbone_lr={backbone_lr}",
-            f"head_lr={head_lr}",
-            flush=True,
-        )
-
+    def _check_slow_learner_optimizer(self):
+        if not int(getattr(self.args, "ebdr_use_slow_learner", 0)):
+            return
+        key = (int(self.current_task), id(self.opt))
+        if getattr(self, "_slow_checked_key", None) == key:
+            return
+        groups = self.opt.param_groups
+        if [g.get("name") for g in groups] != ["backbone", "head"]:
+            raise RuntimeError("Slow-learner optimizer groups were replaced.")
+        actual_ids = [id(p) for g in groups for p in g["params"]]
+        expected_ids = {id(p) for p in self.net.parameters() if p.requires_grad}
+        if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != expected_ids:
+            raise RuntimeError("Optimizer has missing, duplicate, or stale parameters.")
+        print("[SLOW-LR-ACTUAL]", f"task={int(self.current_task) + 1}",
+              [(g["name"], g["lr"], sum(p.numel() for p in g["params"]))
+               for g in groups], flush=True)
+        self._slow_checked_key = key
 
     def _paper_replay_soft_loss(
         self,
@@ -2971,6 +2957,7 @@ class ErEBDR(Er):
         return float(loss.detach().item())
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
+        self._check_slow_learner_optimizer()
         if self._use_cifar10_lode_derpp():
             kwargs.pop("task_id", None)
             return self._observe_c10_lode_derpp(
