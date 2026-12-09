@@ -1,24 +1,40 @@
 from __future__ import annotations
+from contextlib import nullcontext
 import copy
+import inspect
 from typing import Any, Dict, Optional, List
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import transforms as tv_transforms
 
 from .er import Er
+from datasets.utils.continual_dataset import MammothDatasetWrapper
 from utils.buffer import Buffer
 from utils.protected_buffer import ProtectedBuffer
 from utils.augmentations import apply_transform
 from cl_utils.ebdr_adapter import EBDRDistiller
-from cl_utils.replay_synthesis import ShufflePatches
+from cl_utils.replay_synthesis import ShufflePatches, _sample_synthesis_candidates
 
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+def _unwrap_mammoth_dataset(dataset):
+    while isinstance(dataset, MammothDatasetWrapper):
+        dataset = dataset.dataset
+    return dataset
+
+
+def _set_raw_dataset_skip_not_aug(dataset, flag: bool) -> None:
+    dataset = _unwrap_mammoth_dataset(dataset)
+    if hasattr(dataset, "skip_not_aug"):
+        dataset.skip_not_aug = flag
+
 
 _TINYIMG_EBDR_TO_MAMMOTH = [
     32, 139, 171, 142, 187, 2, 68, 195, 193, 131, 127, 28, 98, 44, 35, 145, 191,
@@ -84,12 +100,14 @@ class _CurrentModelEBDRScorer(nn.Module):
         else:
             self.output_perm = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _normalize_input(self, x: torch.Tensor) -> torch.Tensor:
         if x.dim() == 4 and x.size(1) == 3 and self.ds_mean is not None and self.ds_std is not None:
             x_raw = x * self.im_std.to(device=x.device, dtype=x.dtype) + self.im_mean.to(device=x.device, dtype=x.dtype)
             x = (x_raw - self.ds_mean.to(device=x.device, dtype=x.dtype)) / self.ds_std.to(device=x.device, dtype=x.dtype)
+        return x
 
-        out = self.model(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(self._normalize_input(x))
         if isinstance(out, (tuple, list)):
             out = out[0]
 
@@ -98,6 +116,16 @@ class _CurrentModelEBDRScorer(nn.Module):
             out = out[:, self.output_perm.to(device=out.device)]
 
         return out
+
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        x = self._normalize_input(x)
+        if "returnt" in inspect.signature(self.model.forward).parameters:
+            return self.model(x, returnt="features")
+        if hasattr(self.model, "forward_features"):
+            return self.model.forward_features(x)
+        if hasattr(self.model, "features"):
+            return self.model.features(x)
+        return self.model(x)
 
 class ErEBDR(Er):
     NAME = "er_ebdr"
@@ -124,6 +152,7 @@ class ErEBDR(Er):
         g.add_argument("--ebdr_teacher_dataset", type=str, default="cifar100")
         g.add_argument("--ebdr_paper_loss_weight", type=float, default=0.0)
         g.add_argument("--ebdr_paper_loss_temp", type=float, default=2.0)
+        g.add_argument("--ebdr_paper_loss_past_only", type=int, choices=(0, 1), default=0)
 
         g.add_argument("--ebdr_use_slow_learner", type=int, default=0)
         g.add_argument("--ebdr_backbone_lr", type=float, default=1e-4)
@@ -155,6 +184,8 @@ class ErEBDR(Er):
         g.add_argument("--teacher_ckpt", type=str, default=None)
         g.add_argument("--ebdr_identity", action="store_true")
         g.add_argument("--ebdr_debug", action="store_true")
+        g.add_argument("--ebdr_amp", type=int, choices=(0, 1), default=0,
+                       help="Use BF16 autocast for EBDR model forwards on supported CUDA devices.")
 
         g.add_argument("--ebdr_store_raw_replay", type=int, default=0, help="If 1, also store raw stream samples in the (unprotected) buffer.")
         g.add_argument("--ebdr_tinyimg_map_k", type=int, default=32, help="TinyImageNet: samples/class to infer current->EBDR label mapping from teacher.")
@@ -203,6 +234,15 @@ class ErEBDR(Er):
         if not isinstance(self.net, _EBDRLogitBiasWrapper):
             self.net = _EBDRLogitBiasWrapper(self.net).to(getattr(self, "device", "cpu"))
 
+        self._can_concat_forward = not any(
+            isinstance(module, nn.modules.batchnorm._BatchNorm) for module in self.net.modules()
+        )
+        device = self._get_device()
+        self._ebdr_amp_enabled = False
+        if int(getattr(args, "ebdr_amp", 0)) and device.type == "cuda" and torch.cuda.is_available():
+            with torch.cuda.device(device):
+                self._ebdr_amp_enabled = torch.cuda.is_bf16_supported()
+
         if not isinstance(self.buffer, ProtectedBuffer):
             strategy = getattr(self.args, "sample_selection_strategy", "reservoir")
             extra = {}
@@ -225,6 +265,7 @@ class ErEBDR(Er):
 
         self._paper_loss_weight = float(getattr(args, "ebdr_paper_loss_weight", 0.0))
         self._paper_loss_temp = float(getattr(args, "ebdr_paper_loss_temp", 2.0))
+        self._paper_loss_past_only = bool(int(getattr(args, "ebdr_paper_loss_past_only", 0)))
         
         self._ebdr_adaptive_quota = bool(int(getattr(args, "ebdr_adaptive_quota", 0)))
         self._ebdr_protected_budget = int(getattr(args, "ebdr_protected_budget", 0))
@@ -511,8 +552,43 @@ class ErEBDR(Er):
 
         raise RuntimeError("Could not extract an indexable train dataset.")
 
+    def _dataset_targets(self, dataset) -> Optional[torch.Tensor]:
+        if isinstance(dataset, self._XYDataset):
+            return self._dataset_targets(dataset.base)
+        if isinstance(dataset, self._LabelOffsetDataset):
+            targets = self._dataset_targets(dataset.base)
+            return targets + dataset.offset if targets is not None else None
+        if isinstance(dataset, self._LabelMapDataset):
+            targets = self._dataset_targets(dataset.base)
+            if targets is None:
+                return None
+            valid = (targets >= 0) & (targets < dataset.label_map.numel())
+            mapped = dataset.label_map[targets[valid]]
+            if bool((mapped < 0).any()):
+                return None
+            targets = targets.clone()
+            targets[valid] = mapped
+            return targets
+
+        dataset = _unwrap_mammoth_dataset(dataset)
+        if getattr(dataset, "target_transform", None) is not None:
+            return None
+        targets = getattr(dataset, "targets", None)
+        if isinstance(targets, (np.ndarray, list, torch.Tensor)):
+            targets = torch.as_tensor(targets, dtype=torch.long, device="cpu")
+            if targets.ndim == 1 and targets.numel() == len(dataset):
+                return targets
+        return None
+
     def _seen_classes(self, dataset, device):
-        loader = DataLoader(dataset, batch_size=512, shuffle=False, num_workers=0)
+        batch_size, scan_limit = 512, 50000
+        targets = self._dataset_targets(dataset)
+        if targets is not None:
+            # Match the fallback scan, including the full final batch.
+            scan_count = ((scan_limit + batch_size - 1) // batch_size) * batch_size
+            return torch.unique(targets[:scan_count], sorted=True).tolist()
+
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
         ys = []
         with torch.no_grad():
             for batch in loader:
@@ -533,7 +609,7 @@ class ErEBDR(Er):
                     except Exception:
                         continue
                 ys.append(y.to(device))
-                if sum(t.numel() for t in ys) >= 50000:
+                if sum(t.numel() for t in ys) >= scan_limit:
                     break
         if not ys:
             return []
@@ -1043,6 +1119,12 @@ class ErEBDR(Er):
         except Exception:
             pass
 
+        train_loader = getattr(dataset, "train_loader", None)
+        _set_raw_dataset_skip_not_aug(
+            getattr(train_loader, "dataset", None),
+            not self._store_raw_replay and not self._use_cifar10_lode_derpp(),
+        )
+
         # CIFAR-10 LODE gets a protected-old / writable-current split.
         # All other routes are untouched.
         if self._use_cifar10_lode_derpp():
@@ -1077,6 +1159,11 @@ class ErEBDR(Er):
             cur_to_ebdr = self._tinyimg_cur_to_ebdr
             print(f"[DBG BEGIN_TASK_MAP] mapped_n={int((cur_to_ebdr>=0).sum())} "
                 f"cur_labels_minmax={(min(cur_labels), max(cur_labels)) if cur_labels else None}")
+
+    def _amp_context(self, device):
+        if self._ebdr_amp_enabled and torch.device(device).type == "cuda":
+            return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        return nullcontext()
 
     def _forward_unbiased(self, inputs: torch.Tensor) -> torch.Tensor:
         if isinstance(self.net, _EBDRLogitBiasWrapper):
@@ -2208,8 +2295,9 @@ class ErEBDR(Er):
             # If factor=1, there is only one patch, so this equals f(image).
             if xb_raw.dim() != 4 or factor <= 1:
                 xb = apply_transform(xb_raw, transform=self.transform)
-                out = self._forward_unbiased(xb).detach()
-                logits_chunks.append(out)
+                with self._amp_context(device):
+                    out = self._forward_unbiased(xb)
+                logits_chunks.append(out.detach().float())
                 continue
 
             b, c, h, w = xb_raw.shape
@@ -2240,8 +2328,9 @@ class ErEBDR(Er):
             patches = patches.reshape(b * k, c, h, w)
 
             patches = apply_transform(patches, transform=self.transform)
-            patch_logits = self._forward_unbiased(patches).detach()
-            patch_logits = patch_logits.view(b, k, -1)
+            with self._amp_context(device):
+                patch_logits = self._forward_unbiased(patches)
+            patch_logits = patch_logits.detach().float().view(b, k, -1)
 
             avg_logits = patch_logits.mean(dim=1)
             logits_chunks.append(avg_logits)
@@ -2251,6 +2340,38 @@ class ErEBDR(Er):
 
         return torch.cat(logits_chunks, dim=0)
 
+
+    def _preselect_distill_candidates(self, dataset, per_class):
+        if self._ebdr_identity:
+            return dataset, None
+        targets = self._dataset_targets(dataset)
+        if targets is None:
+            return dataset, None
+
+        cfg = self._ebdr.cfg
+        gather_limit = cfg.get("gather_limit")
+        if gather_limit is not None:
+            batch_size = max(1, int(cfg.get("gather_bs", 256)))
+            # The adapter gathers the whole batch that reaches the limit.
+            batches = max(1, (int(gather_limit) + batch_size - 1) // batch_size)
+            targets = targets[:batches * batch_size]
+
+        mipc = max(int(cfg.get("mipc", 20)), per_class * self._ebdr_factor ** 2)
+        classes, inverse, counts = torch.unique(
+            targets, sorted=True, return_inverse=True, return_counts=True,
+        )
+        sampled = _sample_synthesis_candidates(targets, classes.tolist(), mipc, int(cfg.get("seed", 1)))
+        if not sampled:
+            return dataset, None
+
+        # Decode scarce classes only once and preserve the candidate order and repeats.
+        scarce_indices = (counts[inverse] < mipc).nonzero(as_tuple=True)[0]
+        gather_indices = torch.cat([*sampled.values(), scarce_indices]).unique(sorted=True)
+        candidate_indices = {
+            label: torch.searchsorted(gather_indices, indices)
+            for label, indices in sampled.items()
+        }
+        return Subset(dataset, gather_indices.tolist()), candidate_indices
 
     def _add_ebdr_current_task_to_protected_buffer(self, dataset, device: torch.device) -> None:
         """
@@ -2331,13 +2452,22 @@ class ErEBDR(Er):
             max_pool = int(getattr(self.args, "ebdr_mipc", 300) or 300)
             distill_per_class = min(max_pool, max(int(per_class), 2 * int(per_class)))
 
+        image_dataset = _unwrap_mammoth_dataset(raw_ds)
+        previous_skip = getattr(image_dataset, "skip_not_aug", None)
         try:
+            _set_raw_dataset_skip_not_aug(image_dataset, False)
+            distill_ds_ebdr, candidate_indices = self._preselect_distill_candidates(
+                distill_ds_ebdr, distill_per_class,
+            )
             synth_ds = self._ebdr.distill(
                 distill_ds_ebdr,
                 per_class=distill_per_class,
                 device=str(device),
+                candidate_indices=candidate_indices,
             )
         finally:
+            if previous_skip is not None:
+                _set_raw_dataset_skip_not_aug(image_dataset, previous_skip)
             self._ebdr.cfg.pop("teacher_model", None)
             self._ebdr.cfg.pop("raw_score_seen_classes", None)
             del ebdr_teacher
@@ -2423,8 +2553,9 @@ class ErEBDR(Er):
                 for st in range(0, write_n, bs):
                     xb_raw = xs[st:st + bs].to(device, non_blocking=True)
                     xb = apply_transform(xb_raw, transform=self.transform)
-                    out = self._forward_unbiased(xb).detach()
-                    logits_chunks.append(out)
+                    with self._amp_context(device):
+                        out = self._forward_unbiased(xb)
+                    logits_chunks.append(out.detach().float())
                 logits_add = torch.cat(logits_chunks, dim=0) if logits_chunks else torch.empty(0, device=device)
 
             # XDER correction is only allowed when DER is actually enabled.
@@ -2562,49 +2693,63 @@ class ErEBDR(Er):
         except Exception:
             pass
 
-    def get_optimizer(self, params=None, lr=None):
-        """Preserve slow-learner groups whenever Mammoth recreates the optimizer."""
-        if not int(getattr(self.args, "ebdr_use_slow_learner", 0)) or params is not None:
-            return super().get_optimizer(params=params, lr=lr)
+    def _reset_optimizer_for_slow_learner(self) -> None:
+        """Use a small LR for the pretrained backbone and normal LR for the head."""
+        backbone_params = []
+        head_params = []
+        head_keywords = ("head", "classifier", "fc")
 
-        backbone_params, head_params = [], []
         for name, p in self.net.named_parameters():
             if not p.requires_grad:
                 continue
-            is_head = any(part in {"head", "heads", "classifier", "fc"}
-                          for part in name.lower().split("."))
-            (head_params if is_head else backbone_params).append(p)
-        if not backbone_params or not head_params:
-            raise RuntimeError("Slow learner requires nonempty backbone and classifier groups.")
-        backbone_lr = float(self.args.ebdr_backbone_lr)
+            if any(k in name.lower() for k in head_keywords):
+                head_params.append(p)
+            else:
+                backbone_params.append(p)
+
+        if len(head_params) == 0:
+            print(
+                "[SLOW-LEARNER WARNING] No classifier/head parameters found. "
+                "All trainable params will use backbone LR.",
+                flush=True,
+            )
+
+        backbone_lr = float(getattr(self.args, "ebdr_backbone_lr", 1e-4))
         head_lr = getattr(self.args, "ebdr_head_lr", None)
-        head_lr = float(self.args.lr if head_lr is None else head_lr)
-        groups = [
-            {"params": backbone_params, "lr": backbone_lr, "name": "backbone"},
-            {"params": head_params, "lr": head_lr, "name": "head"},
-        ]
-        return super().get_optimizer(params=groups, lr=lr)
+        head_lr = float(getattr(self.args, "lr", 0.001) if head_lr is None else head_lr)
 
-    def _reset_optimizer_for_slow_learner(self) -> None:
-        self.opt = self.get_optimizer()
+        param_groups = []
+        if backbone_params:
+            param_groups.append({"params": backbone_params, "lr": backbone_lr})
+        if head_params:
+            param_groups.append({"params": head_params, "lr": head_lr})
 
-    def _check_slow_learner_optimizer(self):
-        if not int(getattr(self.args, "ebdr_use_slow_learner", 0)):
-            return
-        key = (int(self.current_task), id(self.opt))
-        if getattr(self, "_slow_checked_key", None) == key:
-            return
-        groups = self.opt.param_groups
-        if [g.get("name") for g in groups] != ["backbone", "head"]:
-            raise RuntimeError("Slow-learner optimizer groups were replaced.")
-        actual_ids = [id(p) for g in groups for p in g["params"]]
-        expected_ids = {id(p) for p in self.net.parameters() if p.requires_grad}
-        if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != expected_ids:
-            raise RuntimeError("Optimizer has missing, duplicate, or stale parameters.")
-        print("[SLOW-LR-ACTUAL]", f"task={int(self.current_task) + 1}",
-              [(g["name"], g["lr"], sum(p.numel() for p in g["params"]))
-               for g in groups], flush=True)
-        self._slow_checked_key = key
+        opt_name = str(getattr(self.args, "optimizer", "sgd")).lower()
+        weight_decay = float(getattr(self.args, "optim_wd", 0.0))
+        momentum = float(getattr(self.args, "optim_mom", 0.0))
+        nesterov = bool(getattr(self.args, "optim_nesterov", False))
+
+        if opt_name == "sgd":
+            self.opt = torch.optim.SGD(
+                param_groups, momentum=momentum, weight_decay=weight_decay, nesterov=nesterov
+            )
+        elif opt_name == "adam":
+            self.opt = torch.optim.Adam(param_groups, weight_decay=weight_decay)
+        elif opt_name == "adamw":
+            self.opt = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
+        else:
+            raise ValueError(f"Unsupported optimizer for slow learner: {opt_name}")
+
+        print(
+            "[SLOW-LEARNER]",
+            f"optimizer={opt_name}",
+            f"backbone_params={sum(p.numel() for p in backbone_params)}",
+            f"head_params={sum(p.numel() for p in head_params)}",
+            f"backbone_lr={backbone_lr}",
+            f"head_lr={head_lr}",
+            flush=True,
+        )
+
 
     def _paper_replay_soft_loss(
         self,
@@ -2621,6 +2766,10 @@ class ErEBDR(Er):
         temp = max(float(self._paper_loss_temp), 1e-6)
 
         max_c = min(student_logits.size(1), stored_logits.size(1))
+        if self._paper_loss_past_only:
+            max_c = min(max_c, int(self.n_past_classes))
+            if max_c <= 0:
+                return student_logits.new_zeros(())
         student_sub = student_logits[:, :max_c]
         stored_sub = stored_logits[:, :max_c].detach()
 
@@ -2853,7 +3002,9 @@ class ErEBDR(Er):
         labels = labels.long()
 
         self.opt.zero_grad(set_to_none=True)
-        outputs = self._forward_unbiased(inputs)
+        with self._amp_context(device):
+            outputs = self._forward_unbiased(inputs)
+        outputs = outputs.float()
 
         task_id = int(getattr(self, "current_task", 0))
         cpt = max(1, int(self.cpt))
@@ -2887,7 +3038,9 @@ class ErEBDR(Er):
         )
         if replay_ce_batch is not None:
             buf_inputs_ce, buf_labels_ce, buf_logits_ce = replay_ce_batch
-            buf_outputs_ce = self._forward_unbiased(buf_inputs_ce)
+            with self._amp_context(device):
+                buf_outputs_ce = self._forward_unbiased(buf_inputs_ce)
+            buf_outputs_ce = buf_outputs_ce.float()
             loss = loss + self._c10_lode_beta * self.loss(
                 buf_outputs_ce,
                 buf_labels_ce,
@@ -2901,10 +3054,12 @@ class ErEBDR(Er):
         )
         if replay_mse_batch is not None:
             buf_inputs_mse, buf_labels_mse, buf_logits_mse = replay_mse_batch
-            buf_outputs_mse = self._forward_unbiased(buf_inputs_mse)
+            with self._amp_context(device):
+                buf_outputs_mse = self._forward_unbiased(buf_inputs_mse)
+            buf_outputs_mse = buf_outputs_mse.float()
             loss = loss + self._c10_lode_alpha * F.mse_loss(
                 buf_outputs_mse,
-                buf_logits_mse,
+                buf_logits_mse.float(),
             )
             replay_for_diag = (buf_outputs_mse, buf_labels_mse, buf_logits_mse)
 
@@ -2918,10 +3073,11 @@ class ErEBDR(Er):
             )
             if replay_ebdr_batch is not None:
                 ebdr_inputs, ebdr_labels, ebdr_targets = replay_ebdr_batch
-                ebdr_outputs = self._forward_unbiased(ebdr_inputs)
+                with self._amp_context(device):
+                    ebdr_outputs = self._forward_unbiased(ebdr_inputs)
                 loss = loss + self._paper_loss_weight * self._c10_task_aware_paper_loss(
-                    ebdr_outputs,
-                    ebdr_targets,
+                    ebdr_outputs.float(),
+                    ebdr_targets.float(),
                     ebdr_labels,
                 )
 
@@ -2957,7 +3113,6 @@ class ErEBDR(Er):
         return float(loss.detach().item())
 
     def observe(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
-        self._check_slow_learner_optimizer()
         if self._use_cifar10_lode_derpp():
             kwargs.pop("task_id", None)
             return self._observe_c10_lode_derpp(
@@ -2977,12 +3132,35 @@ class ErEBDR(Er):
             **kwargs,
         )
 
+    def _sample_observe_replay(self, device):
+        if self.buffer.is_empty() or not hasattr(self.buffer, "logits"):
+            return None
+        return self.buffer.get_data(
+            int(getattr(self.args, "minibatch_size", 128)),
+            transform=self.transform,
+            return_index=True,
+            device=device,
+        )
+
     def _observe_existing(self, inputs, labels, not_aug_inputs, epoch=None, **kwargs):
         kwargs.pop("task_id", None)
 
         device = self._get_device()
         self.opt.zero_grad(set_to_none=True)
-        logits = self._forward_unbiased(inputs)
+        batch = self._sample_observe_replay(device) if self._can_concat_forward else None
+        buf_outputs = None
+        if (
+            batch is not None and len(batch) >= 4
+            and batch[1].shape[1:] == inputs.shape[1:]
+            and batch[1].dtype == inputs.dtype
+        ):
+            with self._amp_context(device):
+                combined_logits = self._forward_unbiased(torch.cat((inputs, batch[1]), dim=0))
+            logits, buf_outputs = combined_logits.float().split((inputs.size(0), batch[1].size(0)))
+        else:
+            with self._amp_context(device):
+                logits = self._forward_unbiased(inputs)
+            logits = logits.float()
         labels = labels.long()
 
         start, end = int(self.n_past_classes), int(self.n_seen_classes)
@@ -2999,74 +3177,71 @@ class ErEBDR(Er):
                     labels,
                 )
 
-        buf_outputs = None
         buf_labels = None
-        if not self.buffer.is_empty() and hasattr(self.buffer, "logits"):
-            batch = self.buffer.get_data(
-                int(getattr(self.args, "minibatch_size", 128)),
-                transform=self.transform,
-                return_index=True,
-                device=device,
-            )
-            if len(batch) >= 4:
-                buf_idx, buf_inputs, buf_labels, buf_logits = (
-                    batch[0], batch[1], batch[2].long(), batch[3]
-                )
-                buf_outputs = self._forward_unbiased(buf_inputs)
-                if float(self._replay_seen_ce_weight) != 0.0:
-                    seen_end = int(self.n_seen_classes)
-                    seen_mask = (buf_labels >= 0) & (buf_labels < seen_end)
-                    if bool(seen_mask.any()):
-                        loss = loss + self._replay_seen_ce_weight * self.loss(
-                            buf_outputs[seen_mask, :seen_end],
-                            buf_labels[seen_mask],
-                        )
+        if not self._can_concat_forward:
+            batch = self._sample_observe_replay(device)
+        if batch is not None and len(batch) >= 4:
+            buf_idx, buf_inputs, buf_labels, buf_logits = batch[:4]
+            buf_labels = buf_labels.long()
+            buf_logits = buf_logits.float()
+            if buf_outputs is None:
+                with self._amp_context(device):
+                    buf_outputs = self._forward_unbiased(buf_inputs)
+                buf_outputs = buf_outputs.float()
+            if float(self._replay_seen_ce_weight) != 0.0:
+                seen_end = int(self.n_seen_classes)
+                seen_mask = (buf_labels >= 0) & (buf_labels < seen_end)
+                if bool(seen_mask.any()):
+                    loss = loss + self._replay_seen_ce_weight * self.loss(
+                        buf_outputs[seen_mask, :seen_end],
+                        buf_labels[seen_mask],
+                    )
 
-                if float(self._der_weight) != 0.0:
-                    loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
+            if float(self._der_weight) != 0.0:
+                loss = loss + self._der_weight * F.mse_loss(buf_outputs, buf_logits)
 
-                if float(self._paper_loss_weight) != 0.0:
-                    if self._is_cifar10_raw_selected_route():
-                        paper_loss = self._c10_task_aware_paper_loss(
-                            buf_outputs,
-                            buf_logits,
-                            buf_labels,
-                        )
-                    else:
-                        # Preserve the existing paper-loss behavior for every
-                        # non-CIFAR10/raw-selected route.
-                        paper_loss = self._paper_replay_soft_loss(
-                            buf_outputs,
-                            buf_logits,
-                        )
-                    loss = loss + self._paper_loss_weight * paper_loss
-                if int(self.n_past_classes) > 0:
-                    past_mask = buf_labels < int(self.n_past_classes)
-                    if bool(past_mask.any()):
-                        loss = loss + self._replay_ce_weight * self.loss(
-                            buf_outputs[past_mask, :int(self.n_past_classes)],
-                            buf_labels[past_mask],
-                        )
+            if float(self._paper_loss_weight) != 0.0:
+                if self._is_cifar10_raw_selected_route():
+                    paper_loss = self._c10_task_aware_paper_loss(
+                        buf_outputs,
+                        buf_logits,
+                        buf_labels,
+                    )
+                else:
+                    # Preserve the existing paper-loss behavior for every
+                    # non-CIFAR10/raw-selected route.
+                    paper_loss = self._paper_replay_soft_loss(
+                        buf_outputs,
+                        buf_logits,
+                    )
+                loss = loss + self._paper_loss_weight * paper_loss
+            if int(self.n_past_classes) > 0:
+                past_mask = buf_labels < int(self.n_past_classes)
+                if bool(past_mask.any()):
+                    loss = loss + self._replay_ce_weight * self.loss(
+                        buf_outputs[past_mask, :int(self.n_past_classes)],
+                        buf_labels[past_mask],
+                    )
 
-                if float(self._der_weight) != 0.0:
-                    with torch.no_grad():
-                        chosen = torch.div(buf_labels, int(self.cpt), rounding_mode="floor") < int(self.current_task)
-                        if bool(chosen.any()):
-                            idx_dev = buf_idx[chosen].to(self.update_counter.device)
-                            self.update_counter[idx_dev] += 1
-                            keep = torch.rand_like(idx_dev.float()) * self.update_counter[idx_dev] < 1
-                            if bool(keep.any()):
-                                chosen_idx = torch.nonzero(chosen, as_tuple=False).view(-1)[keep]
-                                updated = self._xder_update_logits(
-                                    buf_logits[chosen_idx],
-                                    buf_outputs.detach()[chosen_idx],
-                                    buf_labels[chosen_idx],
-                                    self.current_task,
-                                    self.n_tasks - self.current_task,
-                                )
-                                self.buffer.logits[buf_idx[chosen_idx].to(self.buffer.device)] = updated.to(self.buffer.device)
-                                if hasattr(self.buffer, "task_labels"):
-                                    self.buffer.task_labels[buf_idx[chosen_idx].to(self.buffer.device)] = int(self.current_task)
+            if float(self._der_weight) != 0.0:
+                with torch.no_grad():
+                    chosen = torch.div(buf_labels, int(self.cpt), rounding_mode="floor") < int(self.current_task)
+                    if bool(chosen.any()):
+                        idx_dev = buf_idx[chosen].to(self.update_counter.device)
+                        self.update_counter[idx_dev] += 1
+                        keep = torch.rand_like(idx_dev.float()) * self.update_counter[idx_dev] < 1
+                        if bool(keep.any()):
+                            chosen_idx = torch.nonzero(chosen, as_tuple=False).view(-1)[keep]
+                            updated = self._xder_update_logits(
+                                buf_logits[chosen_idx],
+                                buf_outputs.detach()[chosen_idx],
+                                buf_labels[chosen_idx],
+                                self.current_task,
+                                self.n_tasks - self.current_task,
+                            )
+                            self.buffer.logits[buf_idx[chosen_idx].to(self.buffer.device)] = updated.to(self.buffer.device)
+                            if hasattr(self.buffer, "task_labels"):
+                                self.buffer.task_labels[buf_idx[chosen_idx].to(self.buffer.device)] = int(self.current_task)
 
 
         if self._future_constraint and int(self.current_task) < int(self.n_tasks) - 1:

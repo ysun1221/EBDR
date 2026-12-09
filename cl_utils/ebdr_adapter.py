@@ -25,7 +25,15 @@ class EBDRDistiller:
     # per_class: target # of synthetic images per class
     # device: cuda, cpu or none
     # returns tensordataset(images, labels) on cpu, contiguous, ready for replay buffer
-    def distill(self, dataset, per_class, device: Optional[str]=None, teacher_model: Optional[torch.nn.Module]=None) -> TensorDataset:
+    def distill(
+        self,
+        dataset,
+        per_class,
+        device: Optional[str] = None,
+        teacher_model: Optional[torch.nn.Module] = None,
+        *,
+        candidate_indices: Optional[dict[int, torch.Tensor]] = None,
+    ) -> TensorDataset:
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if teacher_model is not None:
             self.cfg["teacher_model"] = teacher_model
@@ -40,6 +48,9 @@ class EBDRDistiller:
             x_s, y_s = self._identity_distill(x, y, per_class, device)
 
         elif self.backend is not None:
+            cfg = self.cfg
+            if candidate_indices is not None:
+                cfg = {**cfg, "candidate_indices": candidate_indices}
             if bool(self.cfg.get("debug", False)):
                 try:
                     x_min = float(x.min())
@@ -49,7 +60,7 @@ class EBDRDistiller:
                     x_min = x_max = x_mean = None
                 print(f"[EBDR-ADAPTER] backend entry grad_enabled={torch.is_grad_enabled()} x_req={x.requires_grad} y_req={y.requires_grad} x_stats(min={x_min}, max={x_max}, mean={x_mean}) device={x.device} dtype={x.dtype} per_class={per_class} cfg_keys={sorted(self.cfg.keys())}")
             with torch.enable_grad():
-                x_s, y_s = self.backend(x, y, per_class, self.cfg, device)
+                x_s, y_s = self.backend(x, y, per_class, cfg, device)
             if bool(self.cfg.get("debug", False)):
                 try:
                     xs_min = float(x_s.min())
@@ -82,7 +93,11 @@ class EBDRDistiller:
         return TensorDataset(x_out, y_out)
     
     def _gather(self, dataset, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-    
+        identity = bool(self.cfg.get("identity", False)) or self.cfg.get("mode") == "identity"
+        # The synthesis backend transfers only the crops it scores.
+        gather_device = torch.device("cpu") if device.type == "cuda" and not identity else device
+        non_blocking = gather_device.type != "cpu"
+
         if isinstance(dataset, DataLoader):
             loader = dataset
 
@@ -113,7 +128,7 @@ class EBDRDistiller:
                 batch_size=bs,
                 shuffle=False,
                 num_workers=num_workers,
-                pin_memory=(device.type == "cuda"),
+                pin_memory=(gather_device.type == "cuda"),
             )
 
         gather_limit = self.cfg.get("gather_limit", None)
@@ -130,10 +145,10 @@ class EBDRDistiller:
             else:
                 raise ValueError("Expected batches like (images, labels).")
 
-            xb = xb.to(device, non_blocking=True)
+            xb = xb.to(gather_device, non_blocking=non_blocking)
             if xb.dtype not in (torch.float16, torch.float32, torch.float64):
                 xb = xb.float()
-            yb = yb.to(device=device, dtype=torch.long, non_blocking=True)
+            yb = yb.to(device=gather_device, dtype=torch.long, non_blocking=non_blocking)
 
             xs.append(xb)
             ys.append(yb)
@@ -217,6 +232,7 @@ class EBDRDistiller:
                 "selector_bs",
                 "teacher_model",
                 "return_raw_selected",
+                "candidate_indices",
             ):
                 if k in cfg:
                     extra[k] = cfg[k]

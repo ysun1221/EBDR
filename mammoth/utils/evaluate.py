@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Tuple
 import torch
 from tqdm.auto import tqdm
@@ -50,6 +51,11 @@ def evaluate(model: 'ContinualModel', dataset: 'ContinualDataset', last=False, r
     """
     status = model.net.training
     model.net.eval()
+    device = torch.device(model.device)
+    use_amp = False
+    if getattr(model.args, 'code_optimization', 0) >= 2 and device.type == 'cuda' and torch.cuda.is_available():
+        with torch.cuda.device(device):
+            use_amp = torch.cuda.is_bf16_supported()
     accs, accs_mask_classes = [], []
     n_classes = dataset.get_offsets()[1]
     loss_fn = dataset.get_loss()
@@ -73,14 +79,16 @@ def evaluate(model: 'ContinualModel', dataset: 'ContinualDataset', last=False, r
                 break
             inputs, labels = data[0], data[1]
             inputs, labels = inputs.to(model.device), labels.to(model.device)
-            if 'class-il' not in model.COMPATIBILITY and 'general-continual' not in model.COMPATIBILITY:
-                outputs = model(inputs, k)
-            else:
-                if model.args.eval_future and k >= model.current_task:
+            amp_context = torch.amp.autocast('cuda', dtype=torch.bfloat16) if use_amp else nullcontext()
+            with amp_context:
+                if 'class-il' not in model.COMPATIBILITY and 'general-continual' not in model.COMPATIBILITY:
+                    outputs = model(inputs, k)
+                elif model.args.eval_future and k >= model.current_task:
                     outputs = model.future_forward(inputs)
                 else:
                     outputs = model(inputs)
-
+            if use_amp:
+                outputs = outputs.float()
 
             if return_loss:
                 loss = loss_fn(outputs, labels)

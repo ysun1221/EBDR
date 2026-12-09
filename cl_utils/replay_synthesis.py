@@ -4,14 +4,11 @@ from argparse import Namespace
 import os
 from pathlib import Path
 import random
-from tempfile import TemporaryDirectory
 from typing import Any, Optional, Sequence, Tuple
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
 from tqdm import tqdm
 from torchvision import transforms
 from torchvision import models as torchvision_models
@@ -108,6 +105,32 @@ def _model_device(
     return torch.device("cpu")
 
 
+def _supports_cuda_bf16(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_bf16_supported()
+
+
+class _AutocastTeacherReplica(nn.Module):
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, images: torch.Tensor):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=_supports_cuda_bf16(images.device)):
+            return self.model(images)
+
+
+class _TeacherDataParallel(nn.DataParallel):
+    def replicate(self, module, device_ids):
+        # DataParallel transfers the autocast flag to its threads, but not its dtype.
+        replicas = super().replicate(module, device_ids)
+        if torch.is_autocast_enabled():
+            return [_AutocastTeacherReplica(replica) for replica in replicas]
+        return replicas
+
+
 def _fit_teacher_input(model: nn.Module, images: torch.Tensor, output_size: int) -> torch.Tensor:
     base_model = model.module if hasattr(model, "module") else model
     if hasattr(base_model, "patch_embed") and hasattr(base_model.patch_embed, "img_size"):
@@ -145,6 +168,7 @@ def _batched_forward(
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
     execution_device = _model_device(device, images, model)
+    use_amp = _supports_cuda_bf16(execution_device)
     predictions = []
     model.eval()
     with torch.no_grad():
@@ -153,7 +177,9 @@ def _batched_forward(
                 execution_device,
                 non_blocking=True,
             )
-            predictions.append(model(image_batch))
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                logits = model(image_batch)
+            predictions.append(logits.float())
     return torch.cat(predictions, dim=0)
 
 
@@ -196,7 +222,7 @@ def selector(
             effective_batch_size,
             device=execution_device,
         )
-        crop_losses = _pace_cp_energy(predictions, repeated_labels).reshape(
+        crop_losses = _per_sample_cross_entropy(predictions, repeated_labels).reshape(
             m,
             original_shape[0],
         )
@@ -222,7 +248,13 @@ def mix_images(
     output_size: int,
     grid_factor: int,
     image_count: int,
+    composite_major: bool = False,
 ) -> torch.Tensor:
+    grouped = None
+    if composite_major:
+        slots_per_composite = grid_factor * grid_factor
+        grouped = selected_patches.reshape(image_count, slots_per_composite, *selected_patches.shape[1:])
+
     base_patch_size = output_size // grid_factor
     remainder = output_size % grid_factor
     mixed_images = torch.zeros(
@@ -238,10 +270,11 @@ def mix_images(
         left = 0
         for column_index in range(grid_factor):
             patch_width = base_patch_size + (1 if column_index < remainder else 0)
-            resized_patches = F.interpolate(
-                selected_patches[patch_index * image_count : (patch_index + 1) * image_count],
-                size=(patch_height, patch_width),
-            )
+            if grouped is not None:
+                patches = grouped[:, patch_index]
+            else:
+                patches = selected_patches[patch_index * image_count : (patch_index + 1) * image_count]
+            resized_patches = F.interpolate(patches, size=(patch_height, patch_width))
             mixed_images[
                 :image_count,
                 :,
@@ -474,45 +507,91 @@ def load_model(
         model = torchvision_models.get_model(factory_name, weights=weights_enum.DEFAULT)
     return model
 
-def _save_synthetic_images(options: Namespace, images: torch.Tensor, local_label: int) -> None:
-    class_directory = Path(options.syn_data_path) / f"{local_label:05d}"
-    class_directory.mkdir(parents=True, exist_ok=True)
-    for image_index, image in enumerate(images):
-        output_path = class_directory / f"class{local_label:05d}_id{image_index:05d}.jpg"
-        image_array = image.detach().cpu().numpy().transpose((1, 2, 0))
-        Image.fromarray((image_array * 255).astype(np.uint8)).save(output_path)
+def _sample_synthesis_candidates(
+    y_cpu: torch.Tensor,
+    classes: Sequence[int],
+    mipc: int,
+    seed: int,
+) -> dict[int, torch.Tensor]:
+    """Choose the original candidate indices, including repeats for underfull classes."""
+    generator = torch.Generator().manual_seed(seed)
+    candidates = {}
+    for c in classes:
+        c = int(c)
+        indices = (y_cpu == c).nonzero(as_tuple=True)[0]
+        if indices.numel() == 0:
+            continue
+        if indices.numel() < mipc:
+            reps = (mipc + indices.numel() - 1) // indices.numel()
+            indices = indices.repeat(reps)
+        permutation = torch.randperm(indices.numel(), generator=generator)[:mipc]
+        candidates[c] = indices[permutation]
+    return candidates
 
 
-def _synthesize_images(options: Namespace, teacher: nn.Module, device: torch.device) -> None:
-    candidate_dataset = FixedClassImageFolder(
-        class_ids=options.classes,
-        images_per_class=options.mipc,
-        randomize_files=True,
-        root=options.train_dir,
-        transform=None,
-    )
-    candidate_dataset.transform = transforms.Compose([
-        transforms.ToTensor(),
-        MultiRandomCrop(
-            num_crop=options.num_crop,
-            size=options.input_size,
-            factor=options.factor,
-        ),
-        NORMALIZE_IMAGENET,
-    ])
+class _TensorCropDataset(torch.utils.data.Dataset):
+    def __init__(
+        self,
+        images: torch.Tensor,
+        candidate_indices: dict[int, torch.Tensor],
+        options: Namespace,
+    ) -> None:
+        self.images = images
+        self.samples = []
+        for local_label, c in enumerate(options.classes):
+            if c in candidate_indices:
+                indices = candidate_indices[c].tolist()
+                # The previous ImageFolder pipeline shuffled each class before cropping.
+                random.shuffle(indices)
+                self.samples.extend((index, local_label) for index in indices)
+        self.transform = transforms.Compose([
+            MultiRandomCrop(
+                num_crop=options.num_crop,
+                size=options.input_size,
+                factor=options.factor,
+            ),
+            NORMALIZE_IMAGENET,
+        ])
 
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int):
+        source_index, local_label = self.samples[index]
+        image = self.images[source_index]
+        if image.dim() != 3:
+            raise ValueError("Expected image tensor [C,H,W].")
+        is_uint8 = image.dtype == torch.uint8
+        image = image.float()
+        if is_uint8 or float(image.max()) > 1.5:
+            image = image / 255.0
+        image = image.clamp(0.0, 1.0)
+        if image.size(0) == 1:
+            image = image.expand(3, -1, -1)
+        return self.transform(image), local_label
+
+
+@torch.no_grad()
+def _synthesize_images(
+    options: Namespace,
+    teacher: nn.Module,
+    device: torch.device,
+    candidates: _TensorCropDataset,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     candidate_loader = torch.utils.data.DataLoader(
-        candidate_dataset,
+        candidates,
         batch_size=options.mipc,
         shuffle=False,
-        num_workers=options.workers,
-        pin_memory=False,
+        pin_memory=(device.type == "cuda"),
     )
 
-    for local_label, (candidate_crops, candidate_labels) in enumerate(tqdm(candidate_loader)):
-        selection_count = options.ipc * options.factor**2
+    images, labels = [], []
+    selection_count = options.ipc * options.factor**2
+    use_interaction = options.interaction_energy and options.interaction_lambda > 0
+    for candidate_crops, candidate_labels in tqdm(candidate_loader):
+        local_label = int(candidate_labels[0])
 
-        if bool(getattr(options, "interaction_energy", False)) and float(getattr(options, "interaction_lambda", 0.0)) > 0:
+        if use_interaction:
             selected_patches = selector_with_interaction(
                 selection_count,
                 teacher,
@@ -522,10 +601,10 @@ def _synthesize_images(options: Namespace, teacher: nn.Module, device: torch.dev
                 m=options.num_crop,
                 device=device,
                 factor=options.factor,
-                interaction_lambda=float(getattr(options, "interaction_lambda", 0.005)),
-                pool_mult=float(getattr(options, "interaction_pool_mult", 2.0)),
-                temp=float(getattr(options, "interaction_temp", 2.0)),
-                steps=int(getattr(options, "interaction_steps", 5)),
+                interaction_lambda=options.interaction_lambda,
+                pool_mult=options.interaction_pool_mult,
+                temp=options.interaction_temp,
+                steps=options.interaction_steps,
             )
         else:
             selected_patches = selector(
@@ -542,12 +621,12 @@ def _synthesize_images(options: Namespace, teacher: nn.Module, device: torch.dev
             options.input_size,
             options.factor,
             options.ipc,
+            composite_major=use_interaction,
         )
-        _save_synthetic_images(
-            options,
-            DENORMALIZE_IMAGENET(synthetic_images),
-            local_label,
-        )
+        images.append(DENORMALIZE_IMAGENET(synthetic_images).clamp_(0.0, 1.0).cpu())
+        labels.append(torch.full((synthetic_images.size(0),), options.classes[local_label], dtype=torch.long))
+
+    return torch.cat(images, dim=0).contiguous(), torch.cat(labels, dim=0).contiguous()
 
 
 class SliceLogitsWrapper(nn.Module):
@@ -573,11 +652,20 @@ class SliceLogitsWrapper(nn.Module):
                 out = out.index_select(1, idx)
         return out
 
+    def features(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "features"):
+            return self.model.features(x)
+        if hasattr(self.model, "forward_features"):
+            return self.model.forward_features(x)
+        return self.model(x)
+
+
 
 def _flatten_feature_tensor(feats: torch.Tensor) -> torch.Tensor:
     if isinstance(feats, (tuple, list)):
         feats = feats[0]
 
+    feats = feats.float()
     if feats.dim() == 4:
         feats = F.adaptive_avg_pool2d(feats, 1).flatten(1)
     elif feats.dim() == 3:
@@ -590,33 +678,35 @@ def _flatten_feature_tensor(feats: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def _interaction_features(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _interaction_features(model: nn.Module, x: torch.Tensor, use_amp: bool = False) -> torch.Tensor:
     """
     Feature extractor for interaction energy.
     Falls back to logits if the model does not expose features.
     """
     base = model.module if hasattr(model, "module") else model
 
-    if hasattr(model, "features"):
-        feats = model.features(x)
-    elif hasattr(base, "features"):
-        feats = base.features(x)
-    elif hasattr(model, "forward_features"):
-        feats = model.forward_features(x)
-    elif hasattr(base, "forward_features"):
-        feats = base.forward_features(x)
-    elif hasattr(base, "model") and hasattr(base.model, "features"):
-        feats = base.model.features(x)
-    elif hasattr(base, "model") and hasattr(base.model, "forward_features"):
-        feats = base.model.forward_features(x)
-    else:
-        feats = model(x)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+        if hasattr(model, "features"):
+            feats = model.features(x)
+        elif hasattr(base, "features"):
+            feats = base.features(x)
+        elif hasattr(model, "forward_features"):
+            feats = model.forward_features(x)
+        elif hasattr(base, "forward_features"):
+            feats = base.forward_features(x)
+        elif hasattr(base, "model") and hasattr(base.model, "features"):
+            feats = base.model.features(x)
+        elif hasattr(base, "model") and hasattr(base.model, "forward_features"):
+            feats = base.model.forward_features(x)
+        else:
+            feats = model(x)
 
     feats = _flatten_feature_tensor(feats)
-    return F.normalize(feats.float(), dim=1)
+    return F.normalize(feats, dim=1)
 
 
 @torch.no_grad()
+@torch.amp.autocast("cuda", enabled=False)
 def selector_with_interaction(
     num_select: int,
     model: nn.Module,
@@ -635,8 +725,8 @@ def selector_with_interaction(
     Paper-style mean-field EBDR selector.
 
     This follows Algorithm 1 more closely:
-      1. Treat all generated crops as patch pool Gamma.
-      2. Compute unary CE energy E(gamma; y).
+      1. Compute unary CE energy E(gamma; y) for all generated crops.
+      2. Keep the lowest-energy crop per source image in patch pool Gamma.
       3. Compute normalized feature u(gamma).
       4. Build a top-L candidate pool, L = pool_mult * W.
       5. For each composite, run mean-field slot updates.
@@ -669,11 +759,15 @@ def selector_with_interaction(
         b, k, c, h, w = images.shape
         patch_pool = images.reshape(b * k, c, h, w)
     elif images.dim() == 4:
+        b, k = images.size(0), 1
         patch_pool = images
     else:
         raise ValueError(f"Unexpected crop tensor shape: {tuple(images.shape)}")
 
-    patch_pool = patch_pool.to(device, non_blocking=True)
+    pick_best_crop = k > 1
+    execution_device = _model_device(device, patch_pool, model)
+    use_amp = _supports_cuda_bf16(execution_device)
+    patch_pool = patch_pool.to(execution_device, non_blocking=True)
 
     if patch_pool.size(0) == 0:
         return patch_pool.detach().cpu()
@@ -681,45 +775,31 @@ def selector_with_interaction(
     # In init_images_cuda, each batch corresponds to one class.
     target_label = int(labels.view(-1)[0].item())
 
-    # Safety: if teacher logits are sliced to local class list, labels should be local.
-    # If not, fall back to 0 to avoid crash, matching the previous code behavior.
+    model_size = (int(input_size), int(input_size))
+
+    def model_batches(patches: torch.Tensor):
+        for batch in patches.split(256):
+            if batch.shape[-2:] != model_size:
+                batch = F.interpolate(batch, size=model_size, mode="bilinear", align_corners=False)
+            yield batch
+
     logits_chunks = []
     feat_chunks = []
-    bs = 256
-
     model.eval()
 
-    for st in range(0, patch_pool.size(0), bs):
-        xb = patch_pool[st:st + bs]
-
-        xb_model = xb
-        if xb_model.dim() == 4 and (
-            xb_model.shape[-2] != int(input_size) or xb_model.shape[-1] != int(input_size)
-        ):
-            xb_model = F.interpolate(
-                xb_model,
-                size=(int(input_size), int(input_size)),
-                mode="bilinear",
-                align_corners=False,
-            )
-
-        out = model(xb_model)
+    for xb_model in model_batches(patch_pool):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            out = model(xb_model)
         if isinstance(out, (tuple, list)):
             out = out[0]
 
-        if target_label < 0 or target_label >= out.size(1):
-            safe_label = 0
-        else:
-            safe_label = target_label
-
-        logits_chunks.append(out.detach())
-
-        feats = _interaction_features(model, xb_model)
-        feat_chunks.append(feats.detach())
+        logits_chunks.append(out.float().detach())
+        if not pick_best_crop:
+            feat_chunks.append(_interaction_features(model, xb_model, use_amp))
 
     logits_all = torch.cat(logits_chunks, dim=0)
-    feats_all = torch.cat(feat_chunks, dim=0)
 
+    # Sliced teacher logits expect local labels. Keep the fallback to class 0.
     safe_label = target_label
     if safe_label < 0 or safe_label >= logits_all.size(1):
         safe_label = 0
@@ -728,11 +808,19 @@ def selector_with_interaction(
         (logits_all.size(0),),
         safe_label,
         dtype=torch.long,
-        device=device,
+        device=execution_device,
     )
 
     unary_all = F.cross_entropy(logits_all, targets, reduction="none")
+    if pick_best_crop:
+        best_k = unary_all.view(b, k).argmin(dim=1)
+        best_indices = torch.arange(b, device=execution_device) * k + best_k
+        patch_pool = patch_pool.index_select(0, best_indices)
+        unary_all = unary_all.index_select(0, best_indices)
+        feat_chunks = [_interaction_features(model, xb_model, use_amp) for xb_model in model_batches(patch_pool)]
     unary_all = unary_all - unary_all.min()
+
+    feats_all = torch.cat(feat_chunks, dim=0)
 
     # Paper uses top-L = 2W. Here W = num_select.
     top_l = max(num_select, int(round(float(pool_mult) * num_select)))
@@ -746,14 +834,14 @@ def selector_with_interaction(
     cand_feats = F.normalize(cand_feats.float(), dim=1)
 
     selected_global = []
-    available = torch.ones(top_l, dtype=torch.bool, device=device)
+    available = torch.ones(top_l, dtype=torch.bool, device=execution_device)
 
     for _ in range(num_composites):
         cand_ids = torch.nonzero(available, as_tuple=False).view(-1)
 
         if cand_ids.numel() < slots_per_composite:
             # If not enough unused candidates remain, allow reuse from full top-L pool.
-            cand_ids = torch.arange(top_l, device=device)
+            cand_ids = torch.arange(top_l, device=execution_device)
 
         L = cand_ids.numel()
         S = min(slots_per_composite, num_select - len(selected_global), L)
@@ -764,16 +852,17 @@ def selector_with_interaction(
         unary = cand_unary.index_select(0, cand_ids)
         feats = cand_feats.index_select(0, cand_ids)
 
-        # q_s(gamma) initialized from unary energy.
-        q = torch.softmax(-unary.unsqueeze(0).repeat(S, 1) / tau, dim=1)
+        # Shift the tie-breaking preference by slot without using the RNG.
+        slot_ranks = torch.arange(S, device=execution_device)[:, None]
+        candidate_ranks = torch.arange(L, device=execution_device)
+        slot_noise = 1.0 - ((candidate_ranks - slot_ranks) % L) / L
+        q = torch.softmax(-unary.unsqueeze(0) / tau + 1e-4 * slot_noise, dim=1)
+        ubar = q @ feats
 
+        # Later slots in each sweep use the updated expectations of earlier slots.
         for _step in range(steps):
-            # ubar_s = sum_gamma q_s(gamma) u(gamma)
-            ubar = q @ feats
-
-            q_new = []
             for s in range(S):
-                interaction = torch.zeros(L, device=device)
+                interaction = torch.zeros(L, device=execution_device)
 
                 for sp in range(S):
                     if sp == s:
@@ -784,13 +873,11 @@ def selector_with_interaction(
                     interaction = interaction + lam * (1.0 - sim)
 
                 energy = unary + interaction
-                q_s = torch.softmax(-energy / tau, dim=0)
-                q_new.append(q_s)
-
-            q = torch.stack(q_new, dim=0)
+                q[s] = torch.softmax(-energy / tau, dim=0)
+                ubar[s] = q[s] @ feats
 
         # Decode without replacement inside this composite.
-        used_local = torch.zeros(L, dtype=torch.bool, device=device)
+        used_local = torch.zeros(L, dtype=torch.bool, device=execution_device)
         chosen_local = []
 
         slot_conf = q.max(dim=1).values
@@ -807,7 +894,7 @@ def selector_with_interaction(
             if len(chosen_local) >= S:
                 break
 
-        chosen_ids = cand_ids[torch.tensor(chosen_local, dtype=torch.long, device=device)]
+        chosen_ids = cand_ids[torch.tensor(chosen_local, dtype=torch.long, device=execution_device)]
 
         for idx in chosen_ids.tolist():
             selected_global.append(idx)
@@ -820,7 +907,7 @@ def selector_with_interaction(
         return cand_imgs[:num_select].detach().cpu()
 
     selected_global = selected_global[:num_select]
-    selected_tensor = torch.tensor(selected_global, dtype=torch.long, device=device)
+    selected_tensor = torch.tensor(selected_global, dtype=torch.long, device=execution_device)
 
     selected_imgs = cand_imgs.index_select(0, selected_tensor)
 
@@ -850,6 +937,8 @@ def select_raw_images_by_rded_score(
     per_class: int,
     seed: int,
     device: torch.device,
+    *,
+    candidate_indices: Optional[dict[int, torch.Tensor]] = None,
 ):
     """
     RDED-selected raw replay.
@@ -873,7 +962,8 @@ def select_raw_images_by_rded_score(
         NORMALIZE_IMAGENET,
     ])
 
-    g = torch.Generator().manual_seed(int(seed))
+    if candidate_indices is None:
+        candidate_indices = _sample_synthesis_candidates(y_cpu, cls_list, mipc, int(seed))
 
     selected_x = []
     selected_y = []
@@ -884,16 +974,9 @@ def select_raw_images_by_rded_score(
         c = int(c)
         local_label = int(cls_to_local[c])
 
-        idx = (y_cpu == c).nonzero(as_tuple=True)[0]
-        if idx.numel() == 0:
+        cand_idx = candidate_indices.get(c)
+        if cand_idx is None or cand_idx.numel() == 0:
             continue
-
-        if idx.numel() < mipc:
-            reps = (mipc + idx.numel() - 1) // idx.numel()
-            idx = idx.repeat(reps)
-
-        perm = torch.randperm(idx.numel(), generator=g)[:mipc]
-        cand_idx = idx[perm]
 
         scores = []
         bs = 128
@@ -968,12 +1051,11 @@ def distill_dataset(
     augment: bool = True,
     seed: int = 1,
     device: str = "cuda",
+    *,
+    candidate_indices: Optional[dict[int, torch.Tensor]] = None,
     **kwargs: Any,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    RDED synthesis only (official pipeline) using temporary ImageFolder input.
-    Returns distilled images and labels as tensors.
-    """
+    """Synthesize replay images from gathered tensors and return CPU tensors."""
     device = torch.device(device if torch.cuda.is_available() else "cpu")
     print(f"[RDED-API] distill_dataset entry device={device} per_class={per_class}")
     if device.type != "cuda":
@@ -1064,23 +1146,12 @@ def distill_dataset(
             pretrained=True,
             classes=full_classes,
         )
-        teacher = nn.DataParallel(teacher).cuda()
+        primary_device = device.index if device.index is not None else torch.cuda.current_device()
+        device_ids = [primary_device] + [i for i in range(torch.cuda.device_count()) if i != primary_device]
+        teacher = _TeacherDataParallel(teacher.to(device), device_ids=device_ids)
         teacher.eval()
         for p in teacher.parameters():
             p.requires_grad = False
-
-    def _to_uint8(img: torch.Tensor) -> torch.Tensor:
-        if img.dim() != 3:
-            raise ValueError("Expected image tensor [C,H,W].")
-        img = img.detach().cpu()
-        if img.shape[0] == 1:
-            img = img.repeat(3, 1, 1)
-        if img.dtype != torch.uint8:
-            img = img.float()
-            if img.max().item() <= 1.0 and img.min().item() >= 0.0:
-                img = img * 255.0
-            img = img.clamp(0, 255).round().to(torch.uint8)
-        return img.permute(1, 2, 0)
 
     teacher_use = teacher
     if teacher_model is None and cls_list:
@@ -1120,275 +1191,27 @@ def distill_dataset(
             per_class=per_class,
             seed=seed,
             device=device,
+            candidate_indices=candidate_indices,
         )
 
         return x_s, y_s
 
-    with TemporaryDirectory() as td:
-        td = Path(td)
-        train_dir = td / "train"
-        syn_dir = td / "syn"
-        train_dir.mkdir()
-        syn_dir.mkdir()
-
-        g = torch.Generator().manual_seed(seed)
-        for c in cls_list:
-            class_dir = train_dir / f"{c:05d}"
-            class_dir.mkdir()
-            idx = (y_cpu == c).nonzero(as_tuple=True)[0]
-            if idx.numel() == 0:
-                continue
-            if idx.numel() < mipc:
-                reps = (mipc + idx.numel() - 1) // idx.numel()
-                idx = idx.repeat(reps)
-            perm = torch.randperm(idx.numel(), generator=g)[:mipc]
-            idx = idx[perm]
-            for j, id_val in enumerate(idx.tolist()):
-                img = _to_uint8(x[id_val])
-                Image.fromarray(img.numpy()).save(class_dir / f"img_{j:05d}.png")
-
-        args = Namespace(
-            classes=cls_list,
-            nclass=len(cls_list),
-            mipc=mipc,
-            ipc=per_class,
-            num_crop=num_crop,
-            input_size=input_size,
-            factor=factor,
-            syn_data_path=str(syn_dir),
-            train_dir=str(train_dir),
-            workers=0,
-
-            interaction_energy=bool(kwargs.get("interaction_energy", False)),
-            interaction_lambda=float(kwargs.get("interaction_lambda", 0.0)),
-            interaction_pool_mult=float(kwargs.get("interaction_pool_mult", 2.0)),
-            interaction_temp=float(kwargs.get("interaction_temp", 2.0)),
-            interaction_steps=int(kwargs.get("interaction_steps", 5)),
-        )
-        with torch.no_grad():
-            _synthesize_images(args, teacher=teacher_use, device=torch.device("cuda"))
-
-        syn_classes = list(range(len(cls_list)))
-        syn_ds = FixedClassImageFolder(
-            class_ids=syn_classes,
-            images_per_class=per_class,
-            keep_in_memory=True,
-            randomize_files=False,
-            root=str(syn_dir),
-            transform=transforms.ToTensor(),
-        )
-
-        xs, ys = [], []
-        for i in range(len(syn_ds)):
-            xi, yi = syn_ds[i]
-            xs.append(xi)
-            ys.append(cls_list[int(yi)])
-        if not xs:
-            return x.detach().cpu().clone(), y_cpu.clone()
-
-        x_s = torch.stack(xs, dim=0)
-        y_s = torch.tensor(ys, dtype=torch.long)
-        return x_s, y_s
-
-# PACE_CP_SOFT_V2
-_pace_cp_state = None
-
-_pace_cp_original_ce = globals().get(
-    "_per_sample_cross_entropy",
-    lambda logits, labels: F.cross_entropy(
-        logits, labels, reduction="none"
-    ),
-)
-
-def _pace_cp_energy(logits, labels, *args, **kwargs):
-    state = _pace_cp_state
-    if state is None:
-        return _pace_cp_original_ce(logits, labels)
-
-    import math
-
-    probs = torch.softmax(logits.float(), dim=1)
-    labels = labels.to(logits.device).long().reshape(-1)
-    n, m = state["n"], state["m"]
-
-    if logits.shape[0] != n * m or labels.numel() != n * m:
-        raise RuntimeError("CP selector shape mismatch")
-
-    true_score = 1.0 - probs.gather(
-        1, labels[:, None]
-    ).squeeze(1)
-
-    cal_n = min(
-        max(1, int(n * state["fraction"])),
-        n - state["count"],
+    if candidate_indices is None:
+        candidate_indices = _sample_synthesis_candidates(y_cpu, cls_list, mipc, seed)
+    options = Namespace(
+        classes=cls_list,
+        mipc=mipc,
+        ipc=per_class,
+        num_crop=num_crop,
+        input_size=input_size,
+        factor=factor,
+        interaction_energy=bool(kwargs.get("interaction_energy", False)),
+        interaction_lambda=float(kwargs.get("interaction_lambda", 0.0)),
+        interaction_pool_mult=float(kwargs.get("interaction_pool_mult", 2.0)),
+        interaction_temp=float(kwargs.get("interaction_temp", 2.0)),
+        interaction_steps=int(kwargs.get("interaction_steps", 5)),
     )
-    if cal_n < 2:
-        raise RuntimeError(
-            "CP requires at least 2 calibration images "
-            "beyond the patch quota. Increase --ebdr_mipc."
-        )
-
-    gen = torch.Generator().manual_seed(
-        state["seed"] + state["call"]
-    )
-    cal_ids = torch.randperm(
-        n, generator=gen
-    )[:cal_n].to(logits.device)
-
-    crop_ids = torch.randint(
-        m, (cal_n,), generator=gen
-    ).to(logits.device)
-
-    # Existing selector uses crop-major ordering: [m, n].
-    cal_scores = true_score.reshape(m, n)[crop_ids, cal_ids]
-    rank = math.ceil((cal_n + 1) * (1.0 - state["alpha"]))
-
-    if rank > cal_n:
-        q = cal_scores.new_tensor(float("inf"))
-    else:
-        q = torch.kthvalue(cal_scores, max(1, rank)).values
-
-    prediction_sets = (1.0 - probs) <= q
-    covered = prediction_sets.gather(
-        1, labels[:, None]
-    ).squeeze(1)
-    sizes = prediction_sets.sum(dim=1).float()
-
-    ambiguity = (
-        (sizes - 1).clamp_min(0)
-        / max(1, probs.shape[1] - 1)
-    )
-    penalty = (~covered).float() + ambiguity
-    energy = true_score + state["weight"] * penalty
-    energy = energy.reshape(m, n)
-
-    # Reserve entire source images for calibration.
-    energy[:, cal_ids] = float("inf")
-    valid = torch.ones(
-        n, dtype=torch.bool, device=logits.device
-    )
-    valid[cal_ids] = False
-
-    columns = torch.arange(n, device=logits.device)
-    best = energy.argmin(dim=0)
-    best_values = energy[best, columns]
-    chosen = best_values.argsort()[:state["count"]]
-    chosen_flat = best[chosen] * n + chosen
-
-    baseline = true_score.reshape(m, n).min(dim=0).values
-    baseline[cal_ids] = float("inf")
-    baseline_chosen = baseline.argsort()[:state["count"]]
-    changed = 1.0 - torch.isin(
-        chosen, baseline_chosen
-    ).float().mean().item()
-
-    state["stats"].append((
-        cal_n,
-        q.item(),
-        covered.reshape(m, n)[:, valid].float().mean().item(),
-        sizes.reshape(m, n)[:, valid].mean().item(),
-        covered[chosen_flat].float().mean().item(),
-        changed,
-    ))
-    return energy.reshape(-1)
-
-
-_pace_cp_original_selector = selector
-_pace_cp_original_distill = distill_dataset
-
-
-def selector(*args, **kwargs):
-    import inspect
-
-    if _pace_cp_state is not None:
-        bound = inspect.signature(
-            _pace_cp_original_selector
-        ).bind(*args, **kwargs)
-        bound.apply_defaults()
-        crops = bound.arguments["crop_batches"]
-        _pace_cp_state.update(
-            n=int(crops.shape[0]),
-            m=int(crops.shape[1]),
-            count=int(bound.arguments["selection_count"]),
-        )
-        _pace_cp_state["call"] += 1
-
-    return _pace_cp_original_selector(*args, **kwargs)
-
-
-def distill_dataset(*args, **kwargs):
-    global _pace_cp_state
-    import inspect
-
-    enabled = bool(kwargs.pop("cp_soft", False))
-    alpha = float(kwargs.pop("cp_alpha", 0.1))
-    weight = float(kwargs.pop("cp_weight", 0.5))
-    fraction = float(kwargs.pop("cp_cal_fraction", 0.2))
-
-    if not enabled:
-        return _pace_cp_original_distill(*args, **kwargs)
-
-    if not (0 < alpha < 1 and 0 < fraction < 1 and weight > 0):
-        raise ValueError(
-            "CP requires 0<alpha,fraction<1 and weight>0"
-        )
-
-    if (
-        kwargs.get("return_raw_selected", False)
-        or kwargs.get("interaction_energy", False)
-        or kwargs.get("cp_unary", False)
-    ):
-        raise ValueError(
-            "Use composite storage, interaction_energy=0 "
-            "and disable older cp_unary."
-        )
-
-    bound = inspect.signature(
-        _pace_cp_original_distill
-    ).bind(*args, **kwargs)
-    bound.apply_defaults()
-
-    previous = _pace_cp_state
-    _pace_cp_state = dict(
-        alpha=alpha,
-        weight=weight,
-        fraction=fraction,
-        seed=int(bound.arguments.get("seed", 1)),
-        call=0,
-        stats=[],
-    )
-
-    print(
-        f"[EBDR-CP-SOFT] active=1 alpha={alpha} "
-        f"weight={weight} cal_fraction={fraction}",
-        flush=True,
-    )
-
-    try:
-        result = _pace_cp_original_distill(*args, **kwargs)
-        stats = _pace_cp_state["stats"]
-
-        if not stats:
-            raise RuntimeError(
-                "CP enabled but patch selector was never reached"
-            )
-
-        count = len(stats)
-        avg = [
-            sum(row[i] for row in stats) / count
-            for i in range(6)
-        ]
-
-        print(
-            f"[EBDR-CP-SUMMARY] classes={count} "
-            f"cal_n_mean={avg[0]:.1f} "
-            f"q_mean={avg[1]:.4f} "
-            f"candidate_label_in_set={avg[2]:.3f} "
-            f"set_size={avg[3]:.2f} "
-            f"selected_label_in_set={avg[4]:.3f} "
-            f"selection_changed={avg[5]:.3f}",
-            flush=True,
-        )
-        return result
-    finally:
-        _pace_cp_state = previous
+    candidates = _TensorCropDataset(x.detach().cpu(), candidate_indices, options)
+    if len(candidates) == 0:
+        return x.detach().cpu().clone(), y_cpu.clone()
+    return _synthesize_images(options, teacher_use, device, candidates)

@@ -527,11 +527,21 @@ def store_masked_loaders(train_dataset: Dataset, test_dataset: Dataset,
     # Finalize data, apply unlabeled mask
     train_dataset, test_dataset = _prepare_data_loaders(train_dataset, test_dataset, setting)
 
-    # Create dataloaders
+    # Some models modify the task dataset between iterations. Their workers must
+    # pick up a fresh copy when each iterator starts.
+    optimize_ebdr_loading = (
+        setting.NAME == 'seq-imagenet-r' and getattr(setting.args, 'model', None) in {'er-ebdr', 'er_ebdr'}
+    )
+    train_loader_options = {} if optimize_ebdr_loading else {'persistent_workers': False}
     train_loader = create_seeded_dataloader(setting.args, train_dataset,
-                                            batch_size=setting.args.batch_size, shuffle=True, drop_last=setting.args.drop_last)
-    test_loader = create_seeded_dataloader(setting.args, test_dataset,
-                                           batch_size=setting.args.batch_size, shuffle=False)
+                                            batch_size=setting.args.batch_size, shuffle=True,
+                                            drop_last=setting.args.drop_last, **train_loader_options)
+    test_batch_size = setting.args.batch_size
+    # Early stopping can depend on the existing grouping of batches in the eval loss.
+    if optimize_ebdr_loading and getattr(setting.args, 'fitting_mode', None) != 'early_stopping':
+        test_batch_size = max(test_batch_size, 128)
+    test_loader = create_seeded_dataloader(setting.args, test_dataset, batch_size=test_batch_size,
+                                          shuffle=False, persistent_workers=False)
     setting.test_loaders.append(test_loader)
     setting.train_loader = train_loader
 

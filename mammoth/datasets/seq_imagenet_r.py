@@ -7,12 +7,12 @@ except ImportError as e:
 
 import os
 import torchvision.transforms as transforms # type: ignore[import-untyped]
+import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 import numpy as np
 import pickle
 from PIL import Image
-from typing import Tuple
 
 import yaml
 
@@ -37,6 +37,7 @@ class MyImagenetR(Dataset):
         self.train = train
         self.transform = transform
         self.target_transform = target_transform
+        self.skip_not_aug = False
 
         self.not_aug_transform = transforms.Compose([transforms.Resize((224, 224), interpolation=InterpolationMode.BICUBIC), transforms.ToTensor()])
 
@@ -80,7 +81,7 @@ class MyImagenetR(Dataset):
     def __len__(self):
         return len(self.targets)
 
-    def __getitem__(self, index: int) -> Tuple[Image.Image, int, Image.Image]:
+    def __getitem__(self, index: int) -> tuple:
         """
         Gets the requested element from the dataset.
         :param index: index of the element to be returned
@@ -90,9 +91,8 @@ class MyImagenetR(Dataset):
 
         img = Image.open(img).convert('RGB')
 
-        original_img = img.copy()
-
-        not_aug_img = self.not_aug_transform(original_img)
+        if self.train:
+            not_aug_img = torch.empty(0) if self.skip_not_aug else self.not_aug_transform(img.copy())
 
         if self.transform is not None:
             img = self.transform(img)

@@ -208,7 +208,9 @@ def create_seeded_dataloader(args, dataset, non_verbose=False, **dataloader_args
 
     n_cpus = 4 if not hasattr(os, 'sched_getaffinity') else len(os.sched_getaffinity(0))
     num_workers = min(8, n_cpus) if args.num_workers is None else args.num_workers  # limit to 8 cpus if not specified
-    dataloader_args['num_workers'] = num_workers if 'num_workers' not in dataloader_args else dataloader_args['num_workers']
+    dataloader_args.setdefault('num_workers', num_workers)
+    dataloader_args.setdefault('pin_memory', torch.cuda.is_available())
+    dataloader_args.setdefault('persistent_workers', dataloader_args['num_workers'] > 0)
     if not non_verbose:
         logging.info(f'Using {dataloader_args["num_workers"]} workers for the dataloader.')
     if args.seed is not None:

@@ -97,8 +97,9 @@ def train_single_epoch(model: ContinualModel,
             break
 
         inputs, labels, not_aug_inputs = data[0], data[1], data[2]
-        inputs, labels = inputs.to(model.device), labels.to(model.device, dtype=torch.long)
-        not_aug_inputs = not_aug_inputs.to(model.device)
+        inputs = inputs.to(model.device, non_blocking=True)
+        labels = labels.to(model.device, dtype=torch.long, non_blocking=True)
+        not_aug_inputs = not_aug_inputs.to(model.device, non_blocking=True)
 
         extra_fields = {
             train_loader.dataset.extra_return_fields[k]: _to_device(train_loader.dataset.extra_return_fields[k], data[3 + k], model.device)
